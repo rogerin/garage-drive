@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Garage Drive — Self-hosted S3 Explorer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Poppins:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <!-- Banner exibido se index.html for aberto diretamente via file:// -->
+  <div id="offline-banner" class="offline-banner hidden" role="alert">
+    <div class="offline-banner-card">
+      <div class="brand-dual-bar" aria-hidden="true"><span></span><span></span></div>
+      <h1>Inicie o servidor do Garage Drive</h1>
+      <p>
+        Por segurança, as credenciais S3 nunca ficam no código-fonte nem no navegador. Para acessar seus buckets com streaming de vídeo,
+        miniaturas automáticas e upload multipart:
+      </p>
+      <ol>
+        <li>Copie <code>.env.example</code> para <code>.env</code> e preencha suas credenciais do Garage;</li>
+        <li>Execute <code>node server.mjs</code> e acesse <code>http://127.0.0.1:4390</code>.</li>
+      </ol>
+    </div>
+  </div>
+
+  <!-- Overlay global de Drag & Drop -->
+  <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-overlay-box">
+      <div class="drop-overlay-icon" aria-hidden="true">
+        <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="17 8 12 3 7 8" />
+          <line x1="12" y1="3" x2="12" y2="15" />
+        </svg>
+      </div>
+      <h2>Solte para enviar ao Drive</h2>
+      <p id="drop-overlay-target">Destino: /</p>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <!-- SIDEBAR -->
+    <aside id="sidebar" class="sidebar" aria-label="Navegação do Drive">
+      <div class="sidebar-brand">
+        <img
+          src="/assets/logo-dark"
+          alt="Garage Drive"
+          class="brand-logo"
+          onerror="this.style.display='none'; document.getElementById('brand-fallback').classList.remove('hidden');"
+        />
+        <span id="brand-fallback" class="brand-fallback hidden">Garage Drive</span>
+        <div class="brand-subtitle-row">
+          <span id="brand-kicker" class="brand-kicker">S3 • GARAGE</span>
+          <div class="brand-dual-bar compact" aria-hidden="true"><span></span><span></span></div>
+        </div>
+      </div>
+
+      <div class="sidebar-cta">
+        <button id="btn-open-upload" class="btn-primary-cyan" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+          <span>Novo Upload</span>
+        </button>
+      </div>
+
+      <nav class="sidebar-scroll">
+        <div class="nav-group">
+          <div class="nav-group-label">PRINCIPAL</div>
+          <button class="nav-item active" data-nav="overview" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            </span>
+            <span class="nav-text">Meu Drive</span>
+          </button>
+          <button class="nav-item" data-nav="recent" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            </span>
+            <span class="nav-text">Recentes</span>
+            <span id="nav-count-recent" class="nav-badge">0</span>
+          </button>
+          <button class="nav-item" data-nav="favorites" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+            </span>
+            <span class="nav-text">Favoritos</span>
+            <span id="nav-count-favorites" class="nav-badge">0</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-header">
+            <span class="nav-group-label">PROJETOS AGRUPADOS</span>
+            <span id="nav-projects-count" class="nav-mini-count">0</span>
+          </div>
+          <div id="sidebar-projects" class="nav-list">
+            <div class="nav-skeleton">Carregando projetos…</div>
+          </div>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-header">
+            <span class="nav-group-label">BUCKETS S3</span>
+            <button id="btn-new-bucket" class="nav-action-btn" type="button" title="Criar novo bucket no Garage">
+              + Novo
+            </button>
+          </div>
+          <div id="sidebar-buckets" class="nav-list">
+            <div class="nav-skeleton">Carregando buckets…</div>
+          </div>
+        </div>
+      </nav>
+
+      <div class="sidebar-storage">
+        <div class="storage-header">
+          <span>Armazenamento Garage</span>
+          <span id="storage-percent" class="tabular">0%</span>
+        </div>
+        <div class="storage-bar-track">
+          <div id="storage-bar-fill" class="storage-bar-fill" style="width: 0%"></div>
+        </div>
+        <div id="storage-caption" class="storage-caption">Calculando…</div>
+        <div id="storage-links" class="storage-links hidden">
+          <a id="link-garage-webui" href="#" target="_blank" rel="noopener noreferrer">
+            Painel Garage WebUI ↗
+          </a>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ÁREA PRINCIPAL -->
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-toggle-sidebar" class="icon-btn mobile-only" type="button" aria-label="Abrir menu">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+          <div class="search-wrap">
+            <svg class="search-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+            <input
+              id="global-search"
+              type="search"
+              placeholder="Buscar em todos os buckets, projetos ou caminhos… (⌘K)"
+              autocomplete="off"
+            />
+            <button id="btn-clear-search" class="search-clear hidden" type="button" aria-label="Limpar busca">×</button>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <span id="connection-pill" class="status-pill status-info">
+            <span class="status-dot"></span>
+            <span id="connection-label">Conectando…</span>
+          </span>
+          <button id="btn-refresh" class="btn-secondary" type="button" title="Sincronizar novamente todos os buckets">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+            </svg>
+            <span>Atualizar</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="toolbar">
+        <div id="type-filters" class="filter-pills" role="group" aria-label="Filtrar por tipo de arquivo">
+          <button class="filter-pill active" data-type="all" type="button">Todos</button>
+          <button class="filter-pill" data-type="video" type="button">Vídeos</button>
+          <button class="filter-pill" data-type="image" type="button">Imagens</button>
+          <button class="filter-pill" data-type="document" type="button">Documentos</button>
+          <button class="filter-pill" data-type="audio" type="button">Áudios</button>
+          <button class="filter-pill" data-type="backup" type="button">Backups</button>
+          <button class="filter-pill" data-type="code" type="button">Código &amp; MD</button>
+        </div>
+
+        <div class="toolbar-controls">
+          <label class="sr-only" for="sort-select">Ordenar por</label>
+          <select id="sort-select" class="select-control">
+            <option value="date-desc">Mais recentes</option>
+            <option value="name-asc">Nome (A–Z)</option>
+            <option value="size-desc">Maior tamanho</option>
+            <option value="size-asc">Menor tamanho</option>
+          </select>
+
+          <div class="view-toggle" role="group" aria-label="Modo de exibição">
+            <button id="btn-view-grid" class="view-btn active" type="button" title="Visualização em Grade">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+            </button>
+            <button id="btn-view-list" class="view-btn" type="button" title="Visualização em Lista">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <main id="workspace" class="workspace" aria-live="polite">
+        <div class="loading-state">
+          <div class="spinner" aria-hidden="true"></div>
+          <p>Indexando buckets e agrupando projetos no Garage S3…</p>
+        </div>
+      </main>
+    </div>
+
+    <!-- PAINEL LATERAL DE PRÉ-VISUALIZAÇÃO & DETALHES -->
+    <aside id="preview-drawer" class="preview-drawer hidden" aria-label="Pré-visualização do arquivo">
+      <div class="preview-header">
+        <div class="preview-title-wrap">
+          <span id="preview-badge" class="status-pill status-info">Arquivo</span>
+          <h2 id="preview-filename" class="preview-title">—</h2>
+        </div>
+        <button id="btn-close-preview" class="icon-btn" type="button" aria-label="Fechar pré-visualização">×</button>
+      </div>
+      <div id="preview-stage" class="preview-stage"></div>
+      <div id="preview-actions" class="preview-actions"></div>
+      <div id="preview-meta" class="preview-meta"></div>
+    </aside>
+  </div>
+
+  <!-- MODAL: UPLOAD -->
+  <div id="modal-upload" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-upload-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">ENVIO PARA GARAGE S3</span>
+          <h2 id="modal-upload-title">Enviar arquivos para o Drive</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-upload" type="button" aria-label="Fechar">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="upload-bucket">Bucket de destino</label>
+            <select id="upload-bucket" class="input-control"></select>
+          </div>
+          <div class="form-field">
+            <label for="upload-prefix">Pasta / Projeto (prefixo opcional)</label>
+            <input
+              id="upload-prefix"
+              type="text"
+              class="input-control"
+              list="prefix-suggestions"
+              placeholder="ex.: meu-projeto/videos/"
+            />
+            <datalist id="prefix-suggestions"></datalist>
+          </div>
+        </div>
+
+        <div id="upload-dropzone" class="upload-dropzone">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+          </svg>
+          <p class="dropzone-title">Arraste arquivos aqui ou escolha no computador</p>
+          <p class="dropzone-sub">Arquivos maiores que 20 MB são enviados em blocos multipart S3 (compatível com Cloudflare Tunnel sem limite de 100 MB).</p>
+          <div class="dropzone-buttons">
+            <button id="btn-pick-files" class="btn-primary-navy" type="button">Escolher Arquivos</button>
+            <button id="btn-pick-folder" class="btn-secondary" type="button">Escolher Pasta Inteira</button>
+          </div>
+          <input id="input-files" type="file" multiple class="hidden" />
+          <input id="input-folder" type="file" webkitdirectory directory multiple class="hidden" />
+        </div>
+
+        <div id="upload-queue-wrap" class="upload-queue-wrap hidden">
+          <div class="queue-header">
+            <strong id="upload-queue-summary">0 arquivos selecionados</strong>
+            <button id="btn-clear-queue" class="text-btn" type="button">Limpar fila</button>
+          </div>
+          <div id="upload-queue-list" class="upload-queue-list"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close-modal="modal-upload" type="button">Fechar</button>
+        <button id="btn-start-upload" class="btn-primary-cyan" type="button" disabled>Iniciar Upload</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CRIAR NOVA PASTA -->
+  <div id="modal-folder" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-folder-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">ORGANIZAÇÃO</span>
+          <h2 id="modal-folder-title">Nova pasta</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-folder" type="button" aria-label="Fechar">×</button>
+      </div>
+      <form id="form-folder" class="modal-body">
+        <p id="folder-context-hint" class="modal-hint"></p>
+        <div class="form-field">
+          <label for="input-folder-name">Nome da pasta (ou caminho com /)</label>
+          <input id="input-folder-name" type="text" class="input-control" placeholder="ex.: 2026-11-29_campanha" required />
+        </div>
+        <div class="modal-footer flush">
+          <button class="btn-secondary" data-close-modal="modal-folder" type="button">Cancelar</button>
+          <button class="btn-primary-navy" type="submit">Criar Pasta</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CRIAR NOVO BUCKET -->
+  <div id="modal-bucket" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-bucket-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">GARAGE S3</span>
+          <h2 id="modal-bucket-title">Criar novo bucket</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-bucket" type="button" aria-label="Fechar">×</button>
+      </div>
+      <form id="form-bucket" class="modal-body">
+        <p class="modal-hint">Use apenas letras minúsculas, números e hífens (3 a 63 caracteres).</p>
+        <div class="form-field">
+          <label for="input-bucket-name">Nome do bucket</label>
+          <input id="input-bucket-name" type="text" class="input-control" placeholder="ex.: projetos-backup" pattern="[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]" required />
+        </div>
+        <div class="modal-footer flush">
+          <button class="btn-secondary" data-close-modal="modal-bucket" type="button">Cancelar</button>
+          <button class="btn-primary-navy" type="submit">Criar Bucket</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: MOVER / RENOMEAR -->
+  <div id="modal-move" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-move-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">MOVER OU RENOMEAR</span>
+          <h2 id="modal-move-title">Atualizar localização do arquivo</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-move" type="button" aria-label="Fechar">×</button>
+      </div>
+      <form id="form-move" class="modal-body">
+        <div class="form-field">
+          <label for="move-target-bucket">Bucket de destino</label>
+          <select id="move-target-bucket" class="input-control"></select>
+        </div>
+        <div class="form-field">
+          <label for="move-target-key">Novo caminho completo (chave S3)</label>
+          <input id="move-target-key" type="text" class="input-control mono" required />
+        </div>
+        <div class="modal-footer flush">
+          <button class="btn-secondary" data-close-modal="modal-move" type="button">Cancelar</button>
+          <button class="btn-primary-navy" type="submit">Mover / Renomear</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CONFIRMAR EXCLUSÃO -->
+  <div id="modal-delete" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-delete-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker danger-kicker">AÇÃO IRREVERSÍVEL</span>
+          <h2 id="modal-delete-title">Confirmar exclusão no S3</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-delete" type="button" aria-label="Fechar">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="delete-message" class="modal-hint"></p>
+        <div id="delete-target-box" class="code-box mono"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close-modal="modal-delete" type="button">Cancelar</button>
+        <button id="btn-confirm-delete" class="btn-danger" type="button">Excluir definitivamente</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

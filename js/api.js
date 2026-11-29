@@ -1,0 +1,182 @@
+/**
+ * Cliente API do Garage Drive (/api/*)
+ * Inclui upload multipart em blocos de 20 MB no navegador para compatibilidade com Cloudflare Tunnel (limite 100 MB/req)
+ */
+
+const CHUNK_SIZE = 20 * 1024 * 1024; // 20 MB por parte
+
+async function requestJson(url, options = {}) {
+  const res = await fetch(url, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Falha HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export function fetchOverview(forceRefresh = false) {
+  return requestJson(`/api/overview${forceRefresh ? '?refresh=1' : ''}`);
+}
+
+export function createBucket(name) {
+  return requestJson('/api/buckets', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+}
+
+export function createFolder(bucket, folderPath) {
+  return requestJson(`/api/buckets/${encodeURIComponent(bucket)}/folder`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: folderPath }),
+  });
+}
+
+export function moveObject(sourceBucket, sourceKey, targetBucket, targetKey) {
+  return requestJson(`/api/buckets/${encodeURIComponent(sourceBucket)}/move`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sourceKey, targetBucket, targetKey }),
+  });
+}
+
+export function deleteObject(bucket, key, recursive = false) {
+  const qs = new URLSearchParams({ key, recursive: recursive ? '1' : '0' });
+  return requestJson(`/api/buckets/${encodeURIComponent(bucket)}/object?${qs}`, {
+    method: 'DELETE',
+  });
+}
+
+export function presignObject(bucket, key, expires = 86400, download = false) {
+  const qs = new URLSearchParams({
+    key,
+    expires: String(expires),
+    download: download ? '1' : '0',
+  });
+  return requestJson(`/api/buckets/${encodeURIComponent(bucket)}/presign?${qs}`);
+}
+
+export function getObjectStreamUrl(bucket, key, download = false) {
+  const qs = new URLSearchParams({ key, download: download ? '1' : '0' });
+  return `/api/buckets/${encodeURIComponent(bucket)}/object?${qs}`;
+}
+
+export function getVideoThumbUrl(bucket, key, etag = '') {
+  const qs = new URLSearchParams({ key, etag: etag || '' });
+  return `/api/buckets/${encodeURIComponent(bucket)}/thumb?${qs}`;
+}
+
+export async function fetchTextPreview(bucket, key) {
+  const res = await fetch(getObjectStreamUrl(bucket, key, false), {
+    headers: { Range: 'bytes=0-131071' },
+  });
+  if (!res.ok && res.status !== 206) {
+    throw new Error(`Falha ao ler conteúdo (${res.status})`);
+  }
+  const text = await res.text();
+  return text.length >= 131071 ? `${text}\n\n… (prévia limitada aos primeiros 128 KB)` : text;
+}
+
+function xhrSend(method, url, body, headers, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url);
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (v) xhr.setRequestHeader(k, v);
+    }
+    xhr.upload.addEventListener('progress', (evt) => {
+      if (evt.lengthComputable && typeof onProgress === 'function') {
+        onProgress(evt.loaded, evt.total);
+      }
+    });
+    xhr.addEventListener('load', () => {
+      let data = {};
+      try {
+        data = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        // ignore
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+      } else {
+        reject(new Error(data.error || `Erro no upload (HTTP ${xhr.status})`));
+      }
+    });
+    xhr.addEventListener('error', () => reject(new Error('Erro de rede durante o upload.')));
+    xhr.addEventListener('abort', () => reject(new Error('Upload cancelado.')));
+    xhr.send(body);
+  });
+}
+
+export async function uploadFileWithProgress(bucket, key, file, onProgress) {
+  const encBucket = encodeURIComponent(bucket);
+
+  // Arquivos pequenos (<= 20 MB): upload único direto + SHA-256 calculado no servidor
+  if (file.size <= CHUNK_SIZE) {
+    const qs = new URLSearchParams({ key });
+    return xhrSend(
+      'POST',
+      `/api/buckets/${encBucket}/upload?${qs}`,
+      file,
+      file.type ? { 'X-File-Content-Type': file.type } : {},
+      (loaded, total) => {
+        if (typeof onProgress === 'function') onProgress(Math.round((loaded / (total || 1)) * 100), loaded, total);
+      }
+    );
+  }
+
+  // Arquivos grandes (> 20 MB): Multipart em blocos de 20 MB (passa liso pelo Cloudflare Tunnel!)
+  const init = await requestJson(`/api/buckets/${encBucket}/multipart/init`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key, contentType: file.type || undefined }),
+  });
+
+  const uploadId = init.uploadId;
+  const partSize = init.partSize || CHUNK_SIZE;
+  const totalParts = Math.ceil(file.size / partSize);
+  const parts = [];
+  let uploadedBase = 0;
+
+  try {
+    for (let partNumber = 1; partNumber <= totalParts; partNumber += 1) {
+      const start = (partNumber - 1) * partSize;
+      const end = Math.min(start + partSize, file.size);
+      const blob = file.slice(start, end);
+      const qs = new URLSearchParams({ key, uploadId, partNumber: String(partNumber) });
+
+      const partRes = await xhrSend(
+        'PUT',
+        `/api/buckets/${encBucket}/multipart/part?${qs}`,
+        blob,
+        {},
+        (loaded) => {
+          const overall = Math.min(file.size, uploadedBase + loaded);
+          if (typeof onProgress === 'function') {
+            onProgress(Math.min(99, Math.round((overall / file.size) * 100)), overall, file.size);
+          }
+        }
+      );
+
+      uploadedBase += blob.size;
+      parts.push({ partNumber, etag: partRes.etag });
+    }
+
+    const done = await requestJson(`/api/buckets/${encBucket}/multipart/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key, uploadId, parts }),
+    });
+    if (typeof onProgress === 'function') onProgress(100, file.size, file.size);
+    return done;
+  } catch (err) {
+    await requestJson(`/api/buckets/${encBucket}/multipart/abort`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key, uploadId }),
+    }).catch(() => {});
+    throw err;
+  }
+}

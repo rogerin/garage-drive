@@ -1,0 +1,24 @@
+[Unit]
+Description=Garage Drive — Self-hosted Google Drive UI for Garage S3
+Documentation=https://github.com/rogerin/garage-drive
+After=network-online.target garage.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=garage
+Group=garage
+WorkingDirectory=/opt/garage-drive
+EnvironmentFile=/etc/garage-drive/garage-drive.env
+ExecStart=/usr/bin/node /opt/garage-drive/server.mjs
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/cache/garage-drive-thumbs
+ReadOnlyPaths=/opt/garage-drive /etc/garage-drive
+
+[Install]
+WantedBy=multi-user.target

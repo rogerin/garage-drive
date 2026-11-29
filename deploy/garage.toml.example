@@ -1,0 +1,33 @@
+# Exemplo mínimo e seguro de /etc/garage.toml (Garage v2.x, nó único)
+# Gere os segredos antes de iniciar:
+#   sudo mkdir -p /etc/garage /var/lib/garage/meta /mnt/storage/garage/data
+#   openssl rand -hex 32 | sudo tee /etc/garage/rpc_secret >/dev/null
+#   openssl rand -base64 32 | sudo tee /etc/garage/admin_token >/dev/null
+#   openssl rand -base64 32 | sudo tee /etc/garage/metrics_token >/dev/null
+#   sudo chown -R garage:garage /etc/garage /var/lib/garage /mnt/storage/garage
+#   sudo chmod 600 /etc/garage/*
+
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/mnt/storage/garage/data"
+db_engine = "lmdb"
+
+replication_factor = 1
+
+rpc_bind_addr = "127.0.0.1:3901"
+rpc_public_addr = "127.0.0.1:3901"
+rpc_secret_file = "/etc/garage/rpc_secret"
+
+[s3_api]
+api_bind_addr = "127.0.0.1:3900"
+s3_region = "garage"
+root_domain = ".s3.example.com"
+
+[s3_web]
+bind_addr = "127.0.0.1:3902"
+root_domain = ".example.com"
+
+[admin]
+api_bind_addr = "127.0.0.1:3903"
+admin_token_file = "/etc/garage/admin_token"
+metrics_token_file = "/etc/garage/metrics_token"
+metrics_require_token = true

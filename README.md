@@ -1,0 +1,257 @@
+# Garage Drive
+
+**Seu próprio Google Drive open-source, leve e auto-hospedado para [Garage S3](https://garagehq.deuxfleurs.fr/).**
+
+Construído em **HTML, CSS e JavaScript puro** com uma ponte Node.js **zero-dependências** (`node_modules` = 0). Permite navegar por todos os seus buckets S3, agrupar arquivos automaticamente por **projetos**, assistir vídeos com streaming (`Range`) e **capas/miniaturas automáticas via `ffmpeg`**, enviar arquivos grandes sem bater no limite de 100 MB do Cloudflare Tunnel (upload multipart em blocos de 20 MB) e compartilhar arquivos privados com links temporários (24h).
+
+---
+
+## Principais recursos
+
+- **Todos os buckets em um só lugar:** visão consolidada de espaço ocupado, contagem de objetos e navegação por pastas virtuais.
+- **Agrupamento inteligente por Projetos:** reúne arquivos de um mesmo projeto mesmo espalhados em buckets diferentes (regras customizáveis via `projects.json` + detecção automática por prefixo).
+- **Miniaturas e capas de vídeo automáticas:** busca primeiro capa irmã na pasta (`capa.jpg`/`cover.png`), depois capa embutida no metadado (`attached_pic`), e por fim extrai o quadro 0 via `ffmpeg` com HTTP Range (sem baixar o vídeo inteiro) e cache local em disco.
+- **Upload estilo Google Drive (Drag & Drop + Pastas):** arraste arquivos em qualquer lugar da janela ou envie pastas inteiras. Arquivos `> 20 MB` usam **S3 Multipart Upload em blocos de 20 MB**, funcionando sem erro `413` mesmo atrás do Cloudflare Tunnel gratuito.
+- **Pré-visualização nativa:** player de vídeo com seeking real (`HTTP 206`), imagens, áudio, PDF inline e leitura de Markdown/JSON/CSV/código.
+- **Links pré-assinados (24h) + URIs:** 1 clique para gerar link temporário de download (assinado com `GARAGE_PUBLIC_ENDPOINT`), copiar `s3://...`, comando `rclone`, mover/renomear entre buckets ou excluir com confirmação.
+- **Segurança em primeiro lugar:** nenhuma credencial S3 vai para o navegador nem para o Git; suporta proteção por Nginx `auth_basic` e/ou autenticação Basic Auth embutida (`DRIVE_AUTH_USER` / `DRIVE_AUTH_PASS`).
+
+---
+
+## Arquitetura
+
+```text
+Navegador (https://drive.seu-dominio.com)
+   │
+   ▼ Cloudflare Tunnel / Reverse Proxy HTTPS
+Nginx (127.0.0.1:3913 — Basic Auth + proxy_request_buffering off)
+   │
+   ▼
+Garage Drive (server.mjs em 127.0.0.1:3912 — Node.js puro + FFmpeg)
+   │  ├── Loopback rápido (http://127.0.0.1:3900) para listar, streaming, upload e thumbs
+   │  └── Assina links 24h com GARAGE_PUBLIC_ENDPOINT (https://s3.seu-dominio.com)
+   ▼
+Garage S3 (127.0.0.1:3900 — dados no disco/HD externo)
+```
+
+---
+
+## Parte 1 — Instalando o Garage S3 do zero (Ubuntu / Debian)
+
+> Se você já tem o Garage rodando, pule para a **Parte 2**.
+
+### 1.1 Instalar binário oficial do Garage e dependências
+```bash
+sudo apt-get update
+sudo apt-get install -y curl openssl nginx apache2-utils ffmpeg git
+
+# Baixe a versão mais recente do Garage para sua arquitetura (x86_64 ou aarch64)
+ARCH=$(uname -m)
+GARAGE_VER="v2.3.0"
+curl -fsSL "https://garagehq.deuxfleurs.fr/_releases/${GARAGE_VER}/${ARCH}-unknown-linux-musl/garage" -o /tmp/garage
+sudo install -m 0755 /tmp/garage /usr/local/bin/garage
+rm -f /tmp/garage
+garage --version
+```
+
+### 1.2 Criar usuário, pastas e segredos
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin garage
+sudo mkdir -p /etc/garage /var/lib/garage/meta /mnt/storage/garage/data
+
+openssl rand -hex 32 | sudo tee /etc/garage/rpc_secret >/dev/null
+openssl rand -base64 32 | sudo tee /etc/garage/admin_token >/dev/null
+openssl rand -base64 32 | sudo tee /etc/garage/metrics_token >/dev/null
+
+sudo chown -R garage:garage /etc/garage /var/lib/garage /mnt/storage/garage
+sudo chmod 600 /etc/garage/*
+```
+*(Substitua `/mnt/storage/garage/data` pelo ponto de montagem do seu disco/HD externo.)*
+
+### 1.3 Criar `/etc/garage.toml` e serviço `systemd`
+Use [deploy/garage.toml.example](deploy/garage.toml.example) como base e salve em `/etc/garage.toml` (ajustando `data_dir` e `root_domain`). Em seguida crie `/etc/systemd/system/garage.service`:
+
+```ini
+[Unit]
+Description=Garage S3-compatible object storage daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=garage
+Group=garage
+Environment=RUST_LOG=garage=info
+ExecStart=/usr/local/bin/garage server
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=42000
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/garage /mnt/storage/garage
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Ative o serviço e inicialize o layout do cluster:
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now garage.service
+sudo garage status
+
+# Pegue o NODE_ID exibido em `garage status` e atribua a capacidade do seu disco (ex.: 500G):
+NODE_ID=$(sudo garage status | awk '/^[0-9a-f]{16}/{print $1; exit}')
+sudo garage layout assign -z dc1 -c 500G "$NODE_ID"
+sudo garage layout apply --version 1
+```
+
+### 1.4 Criar o primeiro bucket e a chave dedicada para o Garage Drive
+```bash
+sudo garage bucket create meus-arquivos
+sudo garage key create garage-drive-key
+sudo garage key allow --create-bucket garage-drive-key
+sudo garage bucket allow --read --write meus-arquivos --key garage-drive-key
+```
+> **Importante:** guarde o `Key ID` e a `Secret key` exibidos pelo comando `garage key create` — você vai usá-los apenas no arquivo `.env` (`chmod 600`), **nunca** no Git.
+
+---
+
+## Parte 2 — Instalando o Garage Drive no servidor
+
+### 2.1 Instalar Node.js 22+ (se ainda não tiver)
+```bash
+node -v || (curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs)
+```
+
+### 2.2 Clonar o projeto e configurar credenciais (fora do Git)
+```bash
+sudo git clone https://github.com/rogerin/garage-drive.git /opt/garage-drive
+sudo mkdir -p /etc/garage-drive /var/cache/garage-drive-thumbs
+sudo cp /opt/garage-drive/.env.example /etc/garage-drive/garage-drive.env
+sudo cp /opt/garage-drive/projects.example.json /etc/garage-drive/projects.json
+sudo chown -R garage:garage /etc/garage-drive /var/cache/garage-drive-thumbs
+sudo chmod 600 /etc/garage-drive/garage-drive.env
+```
+
+Edite `/etc/garage-drive/garage-drive.env` com suas chaves reais do Garage:
+```bash
+sudo nano /etc/garage-drive/garage-drive.env
+```
+Principais variáveis:
+- `GARAGE_ENDPOINT=http://127.0.0.1:3900` *(acesso ultrarrápido via loopback no servidor)*
+- `GARAGE_PUBLIC_ENDPOINT=https://s3.seu-dominio.com` *(usado apenas ao gerar links temporários 24h)*
+- `GARAGE_ACCESS_KEY_ID` e `GARAGE_SECRET_ACCESS_KEY` *(da chave `garage-drive-key`)*
+- `PROJECTS_CONFIG_PATH=/etc/garage-drive/projects.json`
+- `DRIVE_THUMB_CACHE_DIR=/var/cache/garage-drive-thumbs`
+
+### 2.3 Ativar como serviço `systemd`
+```bash
+sudo cp /opt/garage-drive/deploy/garage-drive.service /etc/systemd/system/garage-drive.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now garage-drive.service
+sudo systemctl status garage-drive.service
+curl -fsS http://127.0.0.1:3912/api/health
+```
+
+---
+
+## Parte 3 — Expor com domínio seguro (Nginx + Basic Auth + Cloudflare Tunnel)
+
+### 3.1 Criar senha de acesso e configurar Nginx
+```bash
+sudo htpasswd -c /etc/nginx/htpasswd_drive seu_usuario
+sudo chown root:www-data /etc/nginx/htpasswd_drive
+sudo chmod 640 /etc/nginx/htpasswd_drive
+
+sudo cp /opt/garage-drive/deploy/nginx-drive.conf /etc/nginx/sites-available/garage-drive
+# Edite server_name para o seu domínio (ex.: drive.seu-dominio.com)
+sudo nano /etc/nginx/sites-available/garage-drive
+
+sudo ln -sf /etc/nginx/sites-available/garage-drive /etc/nginx/sites-enabled/garage-drive
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+### 3.2 Publicar via Cloudflare Tunnel
+Adicione a rota no `/etc/cloudflared/config.yml` **antes** da linha final `- service: http_status:404`:
+```yaml
+  - hostname: s3.seu-dominio.com
+    service: http://127.0.0.1:3900
+  - hostname: drive.seu-dominio.com
+    service: http://127.0.0.1:3913
+```
+
+Crie o registro DNS no Cloudflare e reinicie o túnel:
+```bash
+sudo cloudflared tunnel route dns <SEU_TUNNEL_ID> drive.seu-dominio.com
+sudo systemctl restart cloudflared
+```
+
+Pronto! Acesse `https://drive.seu-dominio.com` com seu usuário e senha.
+
+---
+
+## Rodando localmente no Mac ou Linux (opcional)
+
+```bash
+git clone https://github.com/rogerin/garage-drive.git
+cd garage-drive
+cp .env.example .env
+# Preencha GARAGE_ENDPOINT=https://s3.seu-dominio.com, GARAGE_ACCESS_KEY_ID e GARAGE_SECRET_ACCESS_KEY
+chmod 600 .env
+node server.mjs
+# Abra http://127.0.0.1:4390
+```
+
+---
+
+## Personalizando Projetos (`projects.json`) e Marca
+
+- **Agrupamento de projetos:** edite `projects.json` (veja [projects.example.json](projects.example.json)) para combinar buckets e prefixos sob um mesmo projeto. Qualquer pasta nova fora das regras é agrupada automaticamente.
+- **Logo e nome próprios:** defina `DRIVE_APP_NAME`, `DRIVE_BRAND_SUBTITLE` e `DRIVE_LOGO_DARK_PATH=/caminho/sua-logo-fundo-escuro.png` no `.env`.
+
+---
+
+## Prompt pronto para IA instalar tudo do zero
+
+Quer deixar uma IA (Claude Code, Codex, Gemini CLI ou Antigravity) instalar o **Garage S3 + Garage Drive + Nginx + Basic Auth + Cloudflare Tunnel** no seu servidor Linux automaticamente? Copie o prompt em [INSTALL_PROMPT.md](INSTALL_PROMPT.md) ou abaixo:
+
+```markdown
+Quero instalar do zero no meu servidor Ubuntu/Debian o **Garage S3** + o painel web **Garage Drive** (https://github.com/rogerin/garage-drive) para usar como meu Google Drive próprio.
+
+### Parâmetros do meu ambiente (preencha antes de enviar)
+- **Acesso ao servidor:** ssh usuario@SEU_IP (ou rodando localmente neste servidor)
+- **Disco de dados do Garage:** /mnt/storage/garage/data (capacidade: ex. 500G)
+- **Domínio da API S3:** s3.SEU-DOMINIO.com
+- **Domínio do Drive Web:** drive.SEU-DOMINIO.com
+- **Usuário de login do painel Web:** admin (gere uma senha forte e me entregue no final)
+- **Publicação externa:** Cloudflare Tunnel (já autenticado em /etc/cloudflared) OU Nginx + Certbot HTTPS
+
+### Passo a passo que você deve executar com segurança
+1. **Pré-requisitos:** verifique/instale `curl`, `openssl`, `git`, `ffmpeg`, `nginx`, `apache2-utils` e `Node.js 22+`.
+2. **Garage S3 (pule se já estiver instalado e ativo):**
+   - Instale o binário oficial do Garage v2.x em `/usr/local/bin/garage`.
+   - Crie o usuário de sistema `garage`, gere `/etc/garage/{rpc_secret,admin_token,metrics_token}` com `chmod 600`, crie `/etc/garage.toml` (base em `deploy/garage.toml.example`) com `api_bind_addr = "127.0.0.1:3900"` e `s3_region = "garage"`.
+   - Configure e inicie `garage.service`, aplique o layout (`garage layout assign` + `apply`) e valide `sudo garage status`.
+3. **Bucket e chave dedicada:**
+   - Crie uma chave dedicada `garage-drive-key` (`--create-bucket`), crie pelo menos um bucket inicial (ou conceda `--read --write` em todos os buckets já existentes no Garage) e nunca versione as credenciais em nenhum repositório Git.
+4. **Garage Drive:**
+   - Clone `https://github.com/rogerin/garage-drive.git` em `/opt/garage-drive`.
+   - Crie `/etc/garage-drive/garage-drive.env` (`chmod 600`, dono `garage:garage`) apontando `GARAGE_ENDPOINT=http://127.0.0.1:3900`, `GARAGE_PUBLIC_ENDPOINT=https://s3.SEU-DOMINIO.com`, `DRIVE_PORT=3912` e `DRIVE_THUMB_CACHE_DIR=/var/cache/garage-drive-thumbs`.
+   - Instale e ative `/etc/systemd/system/garage-drive.service` e valide `http://127.0.0.1:3912/api/health`.
+5. **Nginx + Autenticação + Domínio:**
+   - Crie `/etc/nginx/htpasswd_drive` (`chmod 640`, `root:www-data`) ou reutilize o htpasswd existente do Garage.
+   - Configure `/etc/nginx/sites-available/garage-drive` na porta `127.0.0.1:3913` com `auth_basic`, `client_max_body_size 0`, `proxy_request_buffering off` e `proxy_buffering off`, valide `nginx -t` e recarregue o Nginx.
+   - Adicione `drive.SEU-DOMINIO.com -> http://127.0.0.1:3913` (e `s3.SEU-DOMINIO.com -> http://127.0.0.1:3900` se ainda não existir) no `/etc/cloudflared/config.yml`, registre o DNS com `cloudflared tunnel route dns` e reinicie o `cloudflared`.
+6. **Validação ponta a ponta obrigatória:**
+   - Teste `https://drive.SEU-DOMINIO.com` sem senha (deve retornar `401 Unauthorized`).
+   - Teste com senha: `GET /api/overview`, upload de teste, geração de link temporário 24h, e remova o arquivo de teste ao final.
+   - Me entregue um resumo com URLs, status dos serviços e comandos de manutenção.
+```
+
+---
+
+## Licença
+
+MIT © 2026 [Rogério Alencar (@rogerin)](https://github.com/rogerin)

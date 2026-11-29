@@ -1,0 +1,15 @@
+# Credenciais e ambiente local (NUNCA versionar)
+.env
+.env.*
+!.env.example
+projects.json
+*.secret
+*.key
+*.pem
+
+# Sistema e caches
+.DS_Store
+Thumbs.db
+*.log
+tmp/
+node_modules/

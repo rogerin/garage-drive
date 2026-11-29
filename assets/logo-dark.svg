@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 46" fill="none" role="img" aria-label="Garage Drive">
+  <rect x="2" y="5" width="36" height="36" rx="10" fill="#20133C" stroke="#00DEFE" stroke-width="2"/>
+  <path d="M12 20L20 13L28 20" stroke="#FE00CD" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M13 24H27V31C27 32.1 26.1 33 25 33H15C13.9 33 13 32.1 13 31V24Z" stroke="#00DEFE" stroke-width="2.2" stroke-linejoin="round"/>
+  <circle cx="20" cy="28.5" r="1.7" fill="#FFFFFF"/>
+  <text x="48" y="24" fill="#FFFFFF" font-family="Poppins, Inter, system-ui, sans-serif" font-size="18" font-weight="700" letter-spacing="-0.3">Garage Drive</text>
+  <text x="48" y="38" fill="#00DEFE" font-family="Inter, system-ui, sans-serif" font-size="9.5" font-weight="600" letter-spacing="1.4">SELF-HOSTED S3</text>
+</svg>

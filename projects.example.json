@@ -1,0 +1,29 @@
+{
+  "rules": [
+    {
+      "id": "marketing-media",
+      "name": "Marketing & Mídias",
+      "tag": "Conteúdo • Vídeos",
+      "description": "Reels, vídeos de produto, capas e peças de redes sociais.",
+      "color": "#FE00CD",
+      "buckets": ["social-media"],
+      "prefixStartsWith": ["marketing/", "reels/"]
+    },
+    {
+      "id": "backups-servidor",
+      "name": "Backups & Snapshots",
+      "tag": "Infra • SRE",
+      "description": "Bancos de dados, archives compactados e snapshots de projetos.",
+      "color": "#2F88F3",
+      "buckets": ["server-backups", "envs-backups"]
+    },
+    {
+      "id": "docs-publicos",
+      "name": "Documentos Públicos",
+      "tag": "Público • Web",
+      "description": "PDFs, eBooks e materiais distribuídos via website público do Garage.",
+      "color": "#00DEFE",
+      "buckets": ["public-ebooks"]
+    }
+  ]
+}
