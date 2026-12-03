@@ -1,5 +1,6 @@
 /**
- * Renderização modular da interface Garage Drive
+ * Renderização modular da interface Garage Drive v2.0
+ * Inclui seleção em lote, botões de ZIP/Share em pastas, gerenciador de links curtos e inspetor de backups
  */
 
 import {
@@ -14,7 +15,11 @@ import {
   getExtension,
   starIconSvg,
 } from './format.js';
-import { getObjectStreamUrl, getVideoThumbUrl } from './api.js';
+import { getArchiveExtractUrl, getFolderZipUrl, getObjectStreamUrl, getVideoThumbUrl } from './api.js';
+
+export function makeFileId(bucket, key) {
+  return `${bucket}::${key}`;
+}
 
 export function renderSidebar(state, elements) {
   const { overview, nav, favorites } = state;
@@ -30,6 +35,7 @@ export function renderSidebar(state, elements) {
 
   elements.navCountRecent.textContent = formatNumber(Math.min(overview.objects.length, 50));
   elements.navCountFavorites.textContent = formatNumber(favorites.size);
+  elements.navCountShares.textContent = formatNumber(overview.sharesCount || 0);
   elements.navProjectsCount.textContent = formatNumber(overview.projects.length);
 
   const used = overview.totals.bytes;
@@ -195,7 +201,7 @@ export function renderOverview(state) {
           <span class="section-num">02</span>
           <h2>Todos os Buckets S3</h2>
         </div>
-        <span class="section-sub">Navegação completa por pastas e upload direto</span>
+        <span class="section-sub">Navegação completa por pastas, download em .zip e links curtos</span>
       </div>
       <div class="buckets-grid">${bucketCards}</div>
     </section>
@@ -210,6 +216,84 @@ export function renderOverview(state) {
       </div>
       ${renderFileListTable(recentFiles, state)}
     </section>
+  `;
+}
+
+export function renderSharesView(shares) {
+  if (!shares || shares.length === 0) {
+    return `
+      <div class="empty-state">
+        <h3>Nenhum link curto criado ainda</h3>
+        <p>Compartilhe qualquer arquivo, pasta ou seleção para gerar links limpos <code>/s/codigo</code> com validade configurável — ou clique em <strong>Receber Arquivos</strong> no topo.</p>
+      </div>
+    `;
+  }
+
+  const kindLabels = {
+    file: 'Arquivo',
+    folder: 'Pasta',
+    collection: 'Coleção',
+    drop: 'Recebimento (Drop)',
+  };
+
+  return `
+    <div class="table-wrap">
+      <table class="drive-table">
+        <thead>
+          <tr>
+            <th>Entrega / Link</th>
+            <th>Tipo &amp; Origem</th>
+            <th>Validade</th>
+            <th class="num">Acessos</th>
+            <th class="num">Ações</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${shares
+            .map((s) => {
+              const statusBadge = s.expired
+                ? `<span class="status-pill status-error"><span class="status-dot"></span>Expirado</span>`
+                : `<span class="status-pill status-success"><span class="status-dot"></span>Ativo</span>`;
+              const targetDesc =
+                s.kind === 'collection'
+                  ? `${formatNumber((s.items || []).length)} itens selecionados`
+                  : `s3://${s.bucket}/${s.key || s.prefix || ''}`;
+              return `
+                <tr>
+                  <td>
+                    <div class="cell-file-text">
+                      <div class="cell-file-name">${escapeHtml(s.title)}</div>
+                      <div class="cell-file-sub mono">${escapeHtml(s.shareUrl)}</div>
+                    </div>
+                  </td>
+                  <td>
+                    <div class="chip-row">
+                      <span class="mini-chip">${escapeHtml(kindLabels[s.kind] || s.kind)}</span>
+                      ${s.allowUpload && s.kind !== 'drop' ? `<span class="mini-chip">Upload ativo</span>` : ''}
+                      <span class="mini-chip mono" title="${escapeHtml(targetDesc)}">${escapeHtml(targetDesc.slice(0, 42))}${targetDesc.length > 42 ? '…' : ''}</span>
+                    </div>
+                  </td>
+                  <td>
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                      ${statusBadge}
+                      <span style="font-size:12px;color:var(--brand-slate)">${s.expiresAt ? formatDate(s.expiresAt) : 'Permanente'}</span>
+                    </div>
+                  </td>
+                  <td class="num">${formatNumber(s.views || 0)}</td>
+                  <td class="num">
+                    <div class="row-actions">
+                      <button class="btn-secondary" style="padding:5px 10px;font-size:12px" data-copy-text="${escapeHtml(s.shareUrl)}" data-copy-label="Link curto" type="button">Copiar</button>
+                      <a class="btn-secondary" style="padding:5px 10px;font-size:12px;text-decoration:none" href="${escapeHtml(s.shareUrl)}" target="_blank" rel="noopener noreferrer" data-stop-prop="1">Abrir ↗</a>
+                      <button class="btn-danger-outline" style="padding:5px 10px;font-size:12px" data-revoke-share="${escapeHtml(s.code)}" type="button">Revogar</button>
+                    </div>
+                  </td>
+                </tr>
+              `;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    </div>
   `;
 }
 
@@ -241,6 +325,26 @@ export function renderFoldersSection(folders) {
               <div class="folder-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
               <div class="folder-sub">${f.count !== undefined ? `${formatNumber(f.count)} itens • ${formatBytes(f.bytes || 0)}` : 'Pasta'}</div>
             </div>
+            <div class="folder-tile-actions" data-stop-prop="1">
+              <button
+                class="row-icon-btn"
+                data-share-folder-bucket="${escapeHtml(f.bucket)}"
+                data-share-folder-prefix="${escapeHtml(f.prefix)}"
+                data-share-folder-name="${escapeHtml(f.name)}"
+                type="button"
+                title="Compartilhar pasta (/s/)"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+              </button>
+              <a
+                class="row-icon-btn"
+                href="${escapeHtml(getFolderZipUrl(f.bucket, f.prefix))}"
+                title="Baixar pasta em .zip"
+                data-stop-prop="1"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              </a>
+            </div>
           </div>
         `
         )
@@ -257,26 +361,23 @@ export function renderFilesCollection(files, state) {
           <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
         </svg>
         <h3>Nenhum arquivo encontrado aqui</h3>
-        <p>Arraste arquivos para esta janela ou clique em <strong>Novo Upload</strong> para enviar diretamente ao S3.</p>
+        <p>Arraste arquivos ou pastas para esta janela, aperte <strong>⌘V</strong> para colar um print, ou clique em <strong>Novo Upload</strong>.</p>
       </div>
     `;
   }
   return state.viewMode === 'grid' ? renderFileGrid(files, state) : renderFileListTable(files, state);
 }
 
-function fileId(file) {
-  return `${file.bucket}::${file.key}`;
-}
-
 export function renderFileGrid(files, state) {
-  const selectedId = state.selectedFile ? fileId(state.selectedFile) : null;
+  const activePreviewId = state.selectedFile ? makeFileId(state.selectedFile.bucket, state.selectedFile.key) : null;
   return `
     <div class="files-grid">
       ${files
-        .map((f) => {
-          const id = fileId(f);
+        .map((f, idx) => {
+          const id = makeFileId(f.bucket, f.key);
           const isStarred = state.favorites.has(id);
-          const isSelected = id === selectedId;
+          const isPreviewed = id === activePreviewId;
+          const isChecked = state.selectedKeys.has(id);
           const ext = getExtension(f.key) || 'arq';
           let thumbHtml = `<div class="file-type-art">${categoryIconSvg(f.category, 32)}<span class="file-ext-tag">.${escapeHtml(ext)}</span></div>`;
           if (f.category === 'image' && f.size < 15 * 1024 * 1024) {
@@ -301,9 +402,24 @@ export function renderFileGrid(files, state) {
 
           const folderPath = f.key.includes('/') ? f.key.slice(0, f.key.lastIndexOf('/')) : '/';
           return `
-            <article class="file-card${isSelected ? ' selected' : ''}" data-select-bucket="${escapeHtml(f.bucket)}" data-select-key="${escapeHtml(f.key)}">
+            <article
+              class="file-card${isPreviewed ? ' selected' : ''}${isChecked ? ' multi-selected' : ''}"
+              data-select-bucket="${escapeHtml(f.bucket)}"
+              data-select-key="${escapeHtml(f.key)}"
+              data-visible-idx="${idx}"
+            >
               <div class="file-thumb">
                 ${thumbHtml}
+                <button
+                  class="card-check-btn${isChecked ? ' checked' : ''}"
+                  data-toggle-check="${escapeHtml(id)}"
+                  data-visible-idx="${idx}"
+                  type="button"
+                  title="Selecionar para ação em lote (Shift+Clique para intervalo)"
+                  aria-label="Selecionar ${escapeHtml(f.name)}"
+                >
+                  ${isChecked ? '✓' : ''}
+                </button>
                 <button class="card-star-btn${isStarred ? ' starred' : ''}" data-toggle-star="${escapeHtml(id)}" type="button" title="${isStarred ? 'Remover dos favoritos' : 'Favoritar'}">
                   ${starIconSvg(isStarred, 14)}
                 </button>
@@ -326,12 +442,23 @@ export function renderFileGrid(files, state) {
 }
 
 export function renderFileListTable(files, state) {
-  const selectedId = state.selectedFile ? fileId(state.selectedFile) : null;
+  const activePreviewId = state.selectedFile ? makeFileId(state.selectedFile.bucket, state.selectedFile.key) : null;
+  const allChecked = files.length > 0 && files.every((f) => state.selectedKeys.has(makeFileId(f.bucket, f.key)));
+
   return `
     <div class="table-wrap">
       <table class="drive-table">
         <thead>
           <tr>
+            <th style="width:36px">
+              <input
+                type="checkbox"
+                class="row-checkbox"
+                data-check-all-visible="1"
+                ${allChecked ? 'checked' : ''}
+                aria-label="Selecionar todos visíveis"
+              />
+            </th>
             <th>Arquivo</th>
             <th>Projeto / Bucket</th>
             <th>Tipo</th>
@@ -342,13 +469,29 @@ export function renderFileListTable(files, state) {
         </thead>
         <tbody>
           ${files
-            .map((f) => {
-              const id = fileId(f);
+            .map((f, idx) => {
+              const id = makeFileId(f.bucket, f.key);
               const isStarred = state.favorites.has(id);
-              const isSelected = id === selectedId;
+              const isPreviewed = id === activePreviewId;
+              const isChecked = state.selectedKeys.has(id);
               const folderPath = f.key.includes('/') ? f.key.slice(0, f.key.lastIndexOf('/')) : 'raiz';
               return `
-                <tr class="${isSelected ? 'selected' : ''}" data-select-bucket="${escapeHtml(f.bucket)}" data-select-key="${escapeHtml(f.key)}">
+                <tr
+                  class="${isPreviewed ? 'selected' : ''}${isChecked ? ' multi-selected' : ''}"
+                  data-select-bucket="${escapeHtml(f.bucket)}"
+                  data-select-key="${escapeHtml(f.key)}"
+                  data-visible-idx="${idx}"
+                >
+                  <td data-stop-prop="1">
+                    <input
+                      type="checkbox"
+                      class="row-checkbox"
+                      data-toggle-check="${escapeHtml(id)}"
+                      data-visible-idx="${idx}"
+                      ${isChecked ? 'checked' : ''}
+                      aria-label="Selecionar ${escapeHtml(f.name)}"
+                    />
+                  </td>
                   <td>
                     <div class="cell-file">
                       ${
@@ -378,12 +521,19 @@ export function renderFileListTable(files, state) {
                       <button class="row-icon-btn${isStarred ? ' starred' : ''}" data-toggle-star="${escapeHtml(id)}" type="button" title="Favoritar">
                         ${starIconSvg(isStarred, 14)}
                       </button>
+                      <button
+                        class="row-icon-btn"
+                        data-share-file-bucket="${escapeHtml(f.bucket)}"
+                        data-share-file-key="${escapeHtml(f.key)}"
+                        data-share-file-name="${escapeHtml(f.name)}"
+                        type="button"
+                        title="Criar link curto (/s/)"
+                      >
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+                      </button>
                       <a class="row-icon-btn" href="${escapeHtml(getObjectStreamUrl(f.bucket, f.key, true))}" download="${escapeHtml(f.name)}" data-stop-prop="1" title="Baixar">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                       </a>
-                      <button class="row-icon-btn" data-copy-presign-bucket="${escapeHtml(f.bucket)}" data-copy-presign-key="${escapeHtml(f.key)}" type="button" title="Copiar link temporário (24h)">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-                      </button>
                       <button class="row-icon-btn danger" data-delete-bucket="${escapeHtml(f.bucket)}" data-delete-key="${escapeHtml(f.key)}" type="button" title="Excluir">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
                       </button>
@@ -399,7 +549,100 @@ export function renderFileListTable(files, state) {
   `;
 }
 
-export function renderPreviewDrawer(file, elements, textContent = null) {
+export function renderArchiveInspector(container, file, archiveState) {
+  if (!file || !file.inspectableArchive) {
+    container.classList.add('hidden');
+    container.innerHTML = '';
+    return;
+  }
+
+  container.classList.remove('hidden');
+
+  if (archiveState.loading) {
+    container.innerHTML = `
+      <div class="archive-box">
+        <div class="archive-header">
+          <strong>Inspetor de Backup</strong>
+          <span class="mini-chip">Lendo índice…</span>
+        </div>
+        <div style="padding:18px;text-align:center;color:var(--brand-slate)">
+          <div class="spinner" style="width:22px;height:22px;margin:0 auto 8px"></div>
+          Lendo estrutura interna sem baixar o arquivo…
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (archiveState.error) {
+    container.innerHTML = `
+      <div class="archive-box">
+        <div class="archive-header"><strong>Inspetor de Backup</strong></div>
+        <p style="margin:10px 0 0;font-size:12px;color:var(--state-error)">${escapeHtml(archiveState.error)}</p>
+      </div>
+    `;
+    return;
+  }
+
+  const info = archiveState.data;
+  if (!info) return;
+
+  const q = (archiveState.filter || '').trim().toLowerCase();
+  const matches = q ? info.entries.filter((e) => e.path.toLowerCase().includes(q)) : info.entries;
+  const shown = matches.slice(0, 250);
+
+  container.innerHTML = `
+    <div class="archive-box">
+      <div class="archive-header">
+        <div>
+          <strong>Conteúdo do Backup (${escapeHtml(info.format)})</strong>
+          <div style="font-size:11.5px;color:var(--brand-slate)">
+            ${formatNumber(info.totalFiles)} arquivos • ${formatBytes(info.totalUncompressedBytes)} descompactados
+          </div>
+        </div>
+      </div>
+      <input
+        id="archive-filter-input"
+        type="search"
+        class="input-control archive-search"
+        placeholder="Filtrar arquivo dentro do backup…"
+        value="${escapeHtml(archiveState.filter || '')}"
+      />
+      <div class="archive-list">
+        ${
+          shown.length === 0
+            ? `<div style="padding:12px;font-size:12px;color:var(--brand-slate);text-align:center">Nenhum item corresponde ao filtro.</div>`
+            : shown
+                .map(
+                  (e) => `
+                  <div class="archive-entry">
+                    <div class="archive-entry-info" title="${escapeHtml(e.path)}">
+                      <span class="archive-entry-path mono">${escapeHtml(e.path)}</span>
+                      <span class="archive-entry-size">${formatBytes(e.size)}</span>
+                    </div>
+                    <a
+                      class="archive-extract-btn"
+                      href="${escapeHtml(getArchiveExtractUrl(file.bucket, file.key, e.path))}"
+                      title="Extrair apenas este arquivo"
+                    >
+                      Extrair
+                    </a>
+                  </div>
+                `
+                )
+                .join('')
+        }
+      </div>
+      ${
+        matches.length > shown.length
+          ? `<div style="font-size:11px;color:var(--brand-slate);margin-top:6px">Exibindo ${shown.length} de ${formatNumber(matches.length)} itens — use o filtro acima para refinar.</div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+export function renderPreviewDrawer(file, elements, textContent = null, navInfo = null) {
   if (!file) {
     elements.previewDrawer.classList.add('hidden');
     return;
@@ -408,6 +651,14 @@ export function renderPreviewDrawer(file, elements, textContent = null) {
   elements.previewDrawer.classList.remove('hidden');
   elements.previewBadge.textContent = CATEGORY_LABELS[file.category] || 'Arquivo';
   elements.previewFilename.textContent = file.name;
+
+  if (navInfo && navInfo.total > 0) {
+    elements.previewCounter.textContent = `${navInfo.index + 1} de ${navInfo.total}`;
+    elements.btnPrevFile.disabled = navInfo.total <= 1;
+    elements.btnNextFile.disabled = navInfo.total <= 1;
+  } else {
+    elements.previewCounter.textContent = '';
+  }
 
   const streamUrl = getObjectStreamUrl(file.bucket, file.key, false);
   const downloadUrl = getObjectStreamUrl(file.bucket, file.key, true);
@@ -432,7 +683,7 @@ export function renderPreviewDrawer(file, elements, textContent = null) {
       <div class="preview-fallback">
         <div style="color:var(--brand-navy);margin-bottom:8px">${categoryIconSvg(file.category, 40)}</div>
         <p style="margin:0"><strong>.${escapeHtml(ext || 'bin')}</strong> • ${formatBytes(file.size)}</p>
-        <p style="margin:4px 0 0;font-size:12px">Use <strong>Baixar</strong> ou <strong>Link 24h</strong> abaixo.</p>
+        <p style="margin:4px 0 0;font-size:12px">${file.inspectableArchive ? 'Veja e extraia itens individuais no Inspetor abaixo.' : 'Use <strong>Baixar</strong> ou <strong>Compartilhar (/s/)</strong> abaixo.'}</p>
       </div>
     `;
   }
@@ -441,17 +692,27 @@ export function renderPreviewDrawer(file, elements, textContent = null) {
   const rcloneCmd = `rclone copyto "garage:${file.bucket}/${file.key}" "./${file.name}"`;
 
   elements.previewActions.innerHTML = `
-    <a class="btn-primary-navy" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(file.name)}">Baixar</a>
-    <button class="btn-secondary" data-copy-presign-bucket="${escapeHtml(file.bucket)}" data-copy-presign-key="${escapeHtml(file.key)}" type="button">Link 24h</button>
+    <a class="btn-primary-navy" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(file.name)}" style="text-decoration:none">Baixar</a>
+    <button
+      class="btn-primary-cyan"
+      style="width:auto;padding:8px 12px;font-size:13px"
+      data-share-file-bucket="${escapeHtml(file.bucket)}"
+      data-share-file-key="${escapeHtml(file.key)}"
+      data-share-file-name="${escapeHtml(file.name)}"
+      type="button"
+    >
+      Compartilhar (/s/)
+    </button>
     ${
       file.publicUrl
-        ? `<a class="btn-secondary full" href="${escapeHtml(file.publicUrl)}" target="_blank" rel="noopener noreferrer">Abrir URL Pública ↗</a>`
+        ? `<a class="btn-secondary full" href="${escapeHtml(file.publicUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">Abrir URL Pública ↗</a>`
         : ''
     }
+    <button class="btn-secondary" data-copy-presign-bucket="${escapeHtml(file.bucket)}" data-copy-presign-key="${escapeHtml(file.key)}" type="button">Link S3 (24h)</button>
     <button class="btn-secondary" data-copy-text="${escapeHtml(s3Uri)}" data-copy-label="URI S3" type="button">Copiar URI S3</button>
     <button class="btn-secondary" data-copy-text="${escapeHtml(rcloneCmd)}" data-copy-label="Comando rclone" type="button">Copiar rclone</button>
     <button class="btn-secondary" data-move-bucket="${escapeHtml(file.bucket)}" data-move-key="${escapeHtml(file.key)}" type="button">Mover / Renomear</button>
-    <button class="btn-danger-outline" data-delete-bucket="${escapeHtml(file.bucket)}" data-delete-key="${escapeHtml(file.key)}" type="button">Excluir</button>
+    <button class="btn-danger-outline full" data-delete-bucket="${escapeHtml(file.bucket)}" data-delete-key="${escapeHtml(file.key)}" type="button">Excluir do S3</button>
   `;
 
   elements.previewMeta.innerHTML = `

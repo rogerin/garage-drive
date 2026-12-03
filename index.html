@@ -26,7 +26,7 @@
     </div>
   </div>
 
-  <!-- Overlay global de Drag & Drop -->
+  <!-- Overlay global de Drag & Drop (suporta arquivos e pastas recursivas) -->
   <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
     <div class="drop-overlay-box">
       <div class="drop-overlay-icon" aria-hidden="true">
@@ -36,7 +36,7 @@
           <line x1="12" y1="3" x2="12" y2="15" />
         </svg>
       </div>
-      <h2>Solte para enviar ao Drive</h2>
+      <h2>Solte arquivos ou pastas inteiras para enviar</h2>
       <p id="drop-overlay-target">Destino: /</p>
     </div>
   </div>
@@ -90,6 +90,13 @@
             </span>
             <span class="nav-text">Favoritos</span>
             <span id="nav-count-favorites" class="nav-badge">0</span>
+          </button>
+          <button class="nav-item" data-nav="shares" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+            </span>
+            <span class="nav-text">Links Compartilhados</span>
+            <span id="nav-count-shares" class="nav-badge">0</span>
           </button>
         </div>
 
@@ -147,14 +154,21 @@
             <input
               id="global-search"
               type="search"
-              placeholder="Buscar em todos os buckets, projetos ou caminhos… (⌘K)"
+              placeholder="Filtrar arquivos, projetos ou pastas… (ou ⌘K para navegação rápida)"
               autocomplete="off"
             />
             <button id="btn-clear-search" class="search-clear hidden" type="button" aria-label="Limpar busca">×</button>
           </div>
+          <button id="btn-open-palette" class="btn-secondary kbd-trigger-btn" type="button" title="Command Palette (⌘K / Ctrl+K)">
+            <span>Ir para…</span>
+            <kbd>⌘K</kbd>
+          </button>
         </div>
 
         <div class="topbar-right">
+          <button id="btn-new-drop-link" class="btn-secondary" type="button" title="Criar link para terceiros enviarem arquivos para uma pasta sua">
+            <span>Receber Arquivos</span>
+          </button>
           <span id="connection-pill" class="status-pill status-info">
             <span class="status-dot"></span>
             <span id="connection-label">Conectando…</span>
@@ -181,6 +195,7 @@
         </div>
 
         <div class="toolbar-controls">
+          <span class="paste-hint" title="Copie um print ou arquivo e aperte ⌘V / Ctrl+V para subir e gerar link na hora">Dica: <strong>⌘V</strong> envia print/arquivo</span>
           <label class="sr-only" for="sort-select">Ordenar por</label>
           <select id="sort-select" class="select-control">
             <option value="date-desc">Mais recentes</option>
@@ -212,24 +227,67 @@
     <aside id="preview-drawer" class="preview-drawer hidden" aria-label="Pré-visualização do arquivo">
       <div class="preview-header">
         <div class="preview-title-wrap">
-          <span id="preview-badge" class="status-pill status-info">Arquivo</span>
+          <div class="preview-top-pills">
+            <span id="preview-badge" class="status-pill status-info">Arquivo</span>
+            <span id="preview-counter" class="preview-counter"></span>
+          </div>
           <h2 id="preview-filename" class="preview-title">—</h2>
         </div>
-        <button id="btn-close-preview" class="icon-btn" type="button" aria-label="Fechar pré-visualização">×</button>
+        <div class="preview-nav-btns">
+          <button id="btn-prev-file" class="icon-btn" type="button" title="Arquivo anterior (←)">‹</button>
+          <button id="btn-next-file" class="icon-btn" type="button" title="Próximo arquivo (→)">›</button>
+          <button id="btn-close-preview" class="icon-btn" type="button" aria-label="Fechar pré-visualização">×</button>
+        </div>
       </div>
       <div id="preview-stage" class="preview-stage"></div>
       <div id="preview-actions" class="preview-actions"></div>
+      <div id="preview-inspector" class="preview-inspector hidden"></div>
       <div id="preview-meta" class="preview-meta"></div>
     </aside>
   </div>
 
-  <!-- MODAL: UPLOAD -->
+  <!-- BARRA FLUTUANTE DE SELEÇÃO EM LOTE -->
+  <div id="bulk-action-bar" class="bulk-action-bar hidden" role="region" aria-label="Ações em lote">
+    <div class="bulk-info">
+      <span id="bulk-count-badge" class="bulk-count-badge">0</span>
+      <span id="bulk-summary-text">selecionados</span>
+      <button id="btn-bulk-select-all" class="bulk-link-btn" type="button">Selecionar todos</button>
+    </div>
+    <div class="bulk-buttons">
+      <button id="btn-bulk-zip" class="btn-primary-cyan bulk-cta" type="button">Baixar .zip</button>
+      <button id="btn-bulk-share" class="btn-secondary bulk-sec" type="button">Compartilhar (/s/)</button>
+      <button id="btn-bulk-links" class="btn-secondary bulk-sec" type="button">Copiar Links</button>
+      <button id="btn-bulk-move" class="btn-secondary bulk-sec" type="button">Mover</button>
+      <button id="btn-bulk-delete" class="btn-danger" type="button">Excluir</button>
+      <button id="btn-bulk-clear" class="icon-btn bulk-close" type="button" title="Limpar seleção (Esc)">×</button>
+    </div>
+  </div>
+
+  <!-- BANDEJA FLUTUANTE DE UPLOAD EM 2º PLANO (ESTILO GOOGLE DRIVE) -->
+  <aside id="upload-tray" class="upload-tray hidden" aria-label="Uploads em segundo plano">
+    <div id="upload-tray-header" class="upload-tray-header">
+      <div class="upload-tray-title-wrap">
+        <span id="upload-tray-dot" class="status-dot" style="background:var(--brand-cyan)"></span>
+        <strong id="upload-tray-title">Enviando arquivos…</strong>
+      </div>
+      <div class="upload-tray-controls">
+        <button id="btn-tray-toggle" class="tray-icon-btn" type="button" title="Minimizar / Expandir">—</button>
+        <button id="btn-tray-close" class="tray-icon-btn" type="button" title="Limpar concluídos">×</button>
+      </div>
+    </div>
+    <div class="upload-tray-overall">
+      <div id="upload-tray-overall-fill" class="upload-tray-overall-fill" style="width:0%"></div>
+    </div>
+    <div id="upload-tray-body" class="upload-tray-body"></div>
+  </aside>
+
+  <!-- MODAL: SELECIONAR DESTINO PARA UPLOAD (ENVIA EM 2º PLANO NA BANDEJA) -->
   <div id="modal-upload" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-upload-title">
     <div class="modal-card modal-lg">
       <div class="modal-header">
         <div>
-          <span class="modal-kicker">ENVIO PARA GARAGE S3</span>
-          <h2 id="modal-upload-title">Enviar arquivos para o Drive</h2>
+          <span class="modal-kicker">ENVIO EM SEGUNDO PLANO</span>
+          <h2 id="modal-upload-title">Enviar arquivos ou pastas para o Drive</h2>
         </div>
         <button class="icon-btn modal-close" data-close-modal="modal-upload" type="button" aria-label="Fechar">×</button>
       </div>
@@ -258,8 +316,8 @@
             <polyline points="17 8 12 3 7 8" />
             <line x1="12" y1="3" x2="12" y2="15" />
           </svg>
-          <p class="dropzone-title">Arraste arquivos aqui ou escolha no computador</p>
-          <p class="dropzone-sub">Arquivos maiores que 20 MB são enviados em blocos multipart S3 (compatível com Cloudflare Tunnel sem limite de 100 MB).</p>
+          <p class="dropzone-title">Arraste arquivos ou pastas inteiras aqui</p>
+          <p class="dropzone-sub">O envio continua em segundo plano no canto inferior direito — você pode fechar esta janela e continuar navegando.</p>
           <div class="dropzone-buttons">
             <button id="btn-pick-files" class="btn-primary-navy" type="button">Escolher Arquivos</button>
             <button id="btn-pick-folder" class="btn-secondary" type="button">Escolher Pasta Inteira</button>
@@ -267,19 +325,105 @@
           <input id="input-files" type="file" multiple class="hidden" />
           <input id="input-folder" type="file" webkitdirectory directory multiple class="hidden" />
         </div>
-
-        <div id="upload-queue-wrap" class="upload-queue-wrap hidden">
-          <div class="queue-header">
-            <strong id="upload-queue-summary">0 arquivos selecionados</strong>
-            <button id="btn-clear-queue" class="text-btn" type="button">Limpar fila</button>
-          </div>
-          <div id="upload-queue-list" class="upload-queue-list"></div>
-        </div>
       </div>
       <div class="modal-footer">
         <button class="btn-secondary" data-close-modal="modal-upload" type="button">Fechar</button>
-        <button id="btn-start-upload" class="btn-primary-cyan" type="button" disabled>Iniciar Upload</button>
       </div>
+    </div>
+  </div>
+
+  <!-- MODAL: COMPARTILHAR LINK CURTO (/s/:code) OU LINK DE RECEBIMENTO -->
+  <div id="modal-share" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-share-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <span id="modal-share-kicker" class="modal-kicker">ENTREGA &amp; COMPARTILHAMENTO</span>
+          <h2 id="modal-share-title">Criar Link Curto (/s/)</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-share" type="button" aria-label="Fechar">×</button>
+      </div>
+      <form id="form-share" class="modal-body">
+        <p id="share-target-summary" class="modal-hint"></p>
+
+        <div id="share-drop-fields" class="form-grid-2 hidden">
+          <div class="form-field">
+            <label for="share-drop-bucket">Bucket de recebimento</label>
+            <select id="share-drop-bucket" class="input-control"></select>
+          </div>
+          <div class="form-field">
+            <label for="share-drop-prefix">Pasta de destino</label>
+            <input id="share-drop-prefix" type="text" class="input-control" placeholder="ex.: recebidos/cliente-x/" />
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="share-title-input">Título da página pública</label>
+          <input id="share-title-input" type="text" class="input-control" required />
+        </div>
+
+        <div class="form-field">
+          <label for="share-expires-select">Validade do link</label>
+          <select id="share-expires-select" class="input-control">
+            <option value="1h">1 hora</option>
+            <option value="24h">24 horas</option>
+            <option value="7d" selected>7 dias</option>
+            <option value="30d">30 dias</option>
+            <option value="never">Sem expirar (permanente até revogar)</option>
+          </select>
+        </div>
+
+        <div class="form-field">
+          <label for="share-note-input">Mensagem / instruções (opcional)</label>
+          <input id="share-note-input" type="text" class="input-control" placeholder="ex.: Vídeos finais aprovados para publicação" />
+        </div>
+
+        <label id="share-allow-upload-row" class="checkbox-row hidden">
+          <input id="share-allow-upload" type="checkbox" />
+          <span>Permitir que quem abrir este link também envie arquivos nesta pasta</span>
+        </label>
+
+        <div id="share-result-box" class="share-result-box hidden">
+          <div class="meta-label">Link pronto e copiado!</div>
+          <div class="share-result-row">
+            <input id="share-result-url" type="text" class="input-control mono" readonly />
+            <button id="btn-copy-created-share" class="btn-primary-navy" type="button">Copiar</button>
+            <a id="btn-open-created-share" class="btn-secondary" href="#" target="_blank" rel="noopener noreferrer" style="text-decoration:none">Abrir ↗</a>
+          </div>
+        </div>
+
+        <div class="modal-footer flush">
+          <button class="btn-secondary" data-close-modal="modal-share" type="button">Fechar</button>
+          <button id="btn-submit-share" class="btn-primary-cyan" type="submit" style="width:auto">Gerar e Copiar Link</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: MOVER EM LOTE -->
+  <div id="modal-bulk-move" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-bulk-move-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">ORGANIZAÇÃO EM LOTE</span>
+          <h2 id="modal-bulk-move-title">Mover arquivos selecionados</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-bulk-move" type="button" aria-label="Fechar">×</button>
+      </div>
+      <form id="form-bulk-move" class="modal-body">
+        <p id="bulk-move-hint" class="modal-hint"></p>
+        <div class="form-field">
+          <label for="bulk-move-bucket">Bucket de destino</label>
+          <select id="bulk-move-bucket" class="input-control"></select>
+        </div>
+        <div class="form-field">
+          <label for="bulk-move-prefix">Pasta de destino (vazio = raiz do bucket)</label>
+          <input id="bulk-move-prefix" type="text" class="input-control mono" list="prefix-suggestions" placeholder="ex.: projeto/arquivados/" />
+        </div>
+        <div class="modal-footer flush">
+          <button class="btn-secondary" data-close-modal="modal-bulk-move" type="button">Cancelar</button>
+          <button class="btn-primary-navy" type="submit">Mover Todos</button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -297,7 +441,7 @@
         <p id="folder-context-hint" class="modal-hint"></p>
         <div class="form-field">
           <label for="input-folder-name">Nome da pasta (ou caminho com /)</label>
-          <input id="input-folder-name" type="text" class="input-control" placeholder="ex.: 2026-11-29_campanha" required />
+          <input id="input-folder-name" type="text" class="input-control" placeholder="ex.: 2026-12-03_campanha" required />
         </div>
         <div class="modal-footer flush">
           <button class="btn-secondary" data-close-modal="modal-folder" type="button">Cancelar</button>
@@ -331,7 +475,7 @@
     </div>
   </div>
 
-  <!-- MODAL: MOVER / RENOMEAR -->
+  <!-- MODAL: MOVER / RENOMEAR INDIVIDUAL -->
   <div id="modal-move" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-move-title">
     <div class="modal-card modal-sm">
       <div class="modal-header">
@@ -376,6 +520,20 @@
         <button class="btn-secondary" data-close-modal="modal-delete" type="button">Cancelar</button>
         <button id="btn-confirm-delete" class="btn-danger" type="button">Excluir definitivamente</button>
       </div>
+    </div>
+  </div>
+
+  <!-- COMMAND PALETTE SPOTLIGHT (⌘K / Ctrl+K) -->
+  <div id="modal-palette" class="modal-backdrop palette-backdrop hidden" role="dialog" aria-modal="true" aria-label="Navegação rápida">
+    <div class="palette-card">
+      <div class="palette-input-wrap">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+        </svg>
+        <input id="palette-input" type="text" placeholder="Pular para pasta, projeto, arquivo ou executar ação…" autocomplete="off" />
+        <kbd>ESC</kbd>
+      </div>
+      <div id="palette-results" class="palette-results"></div>
     </div>
   </div>
 

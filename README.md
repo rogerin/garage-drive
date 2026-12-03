@@ -6,15 +6,16 @@ Construído em **HTML, CSS e JavaScript puro** com uma ponte Node.js **zero-depe
 
 ---
 
-## Principais recursos
+## Principais recursos (v2.0)
 
-- **Todos os buckets em um só lugar:** visão consolidada de espaço ocupado, contagem de objetos e navegação por pastas virtuais.
-- **Agrupamento inteligente por Projetos:** reúne arquivos de um mesmo projeto mesmo espalhados em buckets diferentes (regras customizáveis via `projects.json` + detecção automática por prefixo).
-- **Miniaturas e capas de vídeo automáticas:** busca primeiro capa irmã na pasta (`capa.jpg`/`cover.png`), depois capa embutida no metadado (`attached_pic`), e por fim extrai o quadro 0 via `ffmpeg` com HTTP Range (sem baixar o vídeo inteiro) e cache local em disco.
-- **Upload estilo Google Drive (Drag & Drop + Pastas):** arraste arquivos em qualquer lugar da janela ou envie pastas inteiras. Arquivos `> 20 MB` usam **S3 Multipart Upload em blocos de 20 MB**, funcionando sem erro `413` mesmo atrás do Cloudflare Tunnel gratuito.
-- **Pré-visualização nativa:** player de vídeo com seeking real (`HTTP 206`), imagens, áudio, PDF inline e leitura de Markdown/JSON/CSV/código.
-- **Links pré-assinados (24h) + URIs:** 1 clique para gerar link temporário de download (assinado com `GARAGE_PUBLIC_ENDPOINT`), copiar `s3://...`, comando `rclone`, mover/renomear entre buckets ou excluir com confirmação.
-- **Segurança em primeiro lugar:** nenhuma credencial S3 vai para o navegador nem para o Git; suporta proteção por Nginx `auth_basic` e/ou autenticação Basic Auth embutida (`DRIVE_AUTH_USER` / `DRIVE_AUTH_PASS`).
+- **Todos os buckets em um só lugar + Projetos agrupados:** visão consolidada de espaço ocupado, contagem de objetos e agrupamento inteligente por projetos (via `projects.json` + detecção automática por prefixo).
+- **Seleção em Lote + Streaming `.zip` sem disco:** checkboxes, `Shift+Clique` e `⌘A`, barra de ações em massa (**Mover em lote**, **Excluir em lote**, **Copiar todos os links**) e **Download em `.zip` via streaming direto** de qualquer pasta, projeto ou seleção de arquivos (zero uso de disco temporário no servidor).
+- **Links Curtos de Entrega & Recebimento (`/s/:code`):** páginas públicas limpas com escolha de validade (`1h`, `24h`, `7d`, `30d`, `permanente`) para compartilhar um arquivo, pasta ou coleção (com player de vídeo e download `.zip`) — além de **Links de Recebimento (Drop Request)** para terceiros enviarem arquivos grandes direto para uma pasta sua sem ter acesso ao restante do Drive.
+- **Upload em 2º Plano + `⌘V` + Drag & Drop Recursivo de Pastas:** bandeja flutuante no canto inferior direito com envios paralelos enquanto você navega, suporte completo a árvore de subpastas via Drag & Drop, upload multipart em blocos de 20 MB (compatível com Cloudflare Free) e atalho **`⌘V` / `Ctrl+V`** (cola print ou arquivo, envia e já copia o link curto para o clipboard).
+- **Deep Links na URL + Navegação por Setas + `⌘K` Command Palette:** URL sincronizada com a pasta/projeto atual (F5 e Voltar/Avançar funcionam), setas `←`/`→` para revisar vídeos/imagens em sequência na gaveta lateral e Spotlight `⌘K` para pular para qualquer pasta, projeto, arquivo ou ação.
+- **Inspetor de Backups Compactados (`.zip`, `.tar.zst`, `.tar.gz`, `.tar`):** navegue na árvore interna de arquivos (via HTTP Range para `.zip` e stream para `.tar*`) e extraia **apenas 1 arquivo específico** em segundos sem precisar baixar backups de vários GB.
+- **Miniaturas e capas de vídeo automáticas:** busca capa irmã na pasta (`capa.jpg`), metadado embutido (`attached_pic`) ou quadro via `ffmpeg` com cache em disco.
+- **Segurança em primeiro lugar:** zero credenciais no navegador ou no Git; proteção por Nginx `auth_basic` (com `/s/` liberado apenas para entregas validadas por token) ou Basic Auth embutida.
 
 ---
 

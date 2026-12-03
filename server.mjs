@@ -2,11 +2,13 @@
 /**
  * Garage Drive — Self-hosted Google Drive UI & Zero-Dependency S3 Bridge for Garage
  *
- * - Zero external npm dependencies (built-in Node.js modules only)
- * - Native AWS Signature V4 (path-style), HTTP Range video streaming, FFmpeg cover thumbnails
- * - Supports chunked browser multipart uploads (20 MB parts) to bypass Cloudflare's 100 MB limit
- * - Dual-endpoint support: fast local loopback GARAGE_ENDPOINT + public GARAGE_PUBLIC_ENDPOINT for 24h presigned links
- * - Optional built-in HTTP Basic Auth (DRIVE_AUTH_USER / DRIVE_AUTH_PASS)
+ * Recursos principais:
+ * - Zero dependências npm externas (apenas módulos nativos do Node.js)
+ * - AWS Signature V4 nativo (path-style), HTTP Range video streaming e capas FFmpeg
+ * - Upload multipart em blocos de 20 MB (compatível com Cloudflare Free 100 MB/req)
+ * - Streaming ZIP on-the-fly (pastas, seleções em lote e coleções compartilhadas, zero disco)
+ * - Links curtos de entrega e recebimento (/s/:code) com validade configurável
+ * - Inspetor de backups (.zip via HTTP Range e .tar.zst/.tar.gz/.tar via stream) com extração avulsa
  */
 
 import http from 'node:http';
@@ -15,7 +17,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { execFile } from 'node:child_process';
+import zlib from 'node:zlib';
+import { once } from 'node:events';
+import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -76,10 +80,37 @@ function parseJsonEnv(raw, fallback) {
 
 const internalEndpoint = getEnv('GARAGE_ENDPOINT', 'http://127.0.0.1:3900').replace(/\/+$/, '');
 const publicEndpoint = getEnv('GARAGE_PUBLIC_ENDPOINT', internalEndpoint).replace(/\/+$/, '');
+const thumbCacheDir = getEnv('DRIVE_THUMB_CACHE_DIR', path.join(os.tmpdir(), 'garage-drive-thumbs'));
+
+function resolveWritableDataDir() {
+  const candidates = [
+    getEnv('DRIVE_DATA_DIR', ''),
+    '/var/lib/garage-drive',
+    path.join(os.homedir(), '.config', 'garage-drive'),
+    thumbCacheDir,
+  ].filter(Boolean);
+
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const probe = path.join(dir, `.write-test-${process.pid}`);
+      fs.writeFileSync(probe, 'ok');
+      fs.unlinkSync(probe);
+      return dir;
+    } catch {
+      // tenta próximo diretório gravável
+    }
+  }
+  return thumbCacheDir;
+}
+
+fs.mkdirSync(thumbCacheDir, { recursive: true });
+const dataDir = resolveWritableDataDir();
 
 const config = {
   host: getEnv('DRIVE_HOST', '127.0.0.1'),
   port: Number(getEnv('DRIVE_PORT', getEnv('PORT', '4390'))),
+  publicDriveUrl: getEnv('DRIVE_PUBLIC_URL', '').replace(/\/+$/, ''),
   endpoint: internalEndpoint,
   publicEndpoint,
   webUi: getEnv('GARAGE_WEBUI', '').replace(/\/+$/, ''),
@@ -92,7 +123,9 @@ const config = {
   brandSubtitle: getEnv('DRIVE_BRAND_SUBTITLE', 'S3 • GARAGE'),
   logoDarkPath: getEnv('DRIVE_LOGO_DARK_PATH', ''),
   projectsConfigPath: getEnv('PROJECTS_CONFIG_PATH', path.join(__dirname, 'projects.json')),
-  thumbCacheDir: getEnv('DRIVE_THUMB_CACHE_DIR', path.join(os.tmpdir(), 'garage-drive-thumbs')),
+  thumbCacheDir,
+  dataDir,
+  sharesFilePath: path.join(dataDir, 'shares.json'),
   authUser: getEnv('DRIVE_AUTH_USER', ''),
   authPass: getEnv('DRIVE_AUTH_PASS', ''),
 };
@@ -101,7 +134,6 @@ const MULTIPART_PART_SIZE = 20 * 1024 * 1024; // 20 MB (seguro atrás do Cloudfl
 const OVERVIEW_CACHE_TTL_MS = 20_000;
 let overviewCache = { ts: 0, data: null };
 
-// Regras customizadas opcionais de agrupamento de projetos
 let customProjectRules = [];
 try {
   if (config.projectsConfigPath && fs.existsSync(config.projectsConfigPath)) {
@@ -112,10 +144,9 @@ try {
   console.warn('[Garage Drive] Falha ao ler PROJECTS_CONFIG_PATH:', err.message);
 }
 
-// Cache e fila de miniaturas de vídeo (extração via capa irmã / metadado attached_pic / quadro 0)
-fs.mkdirSync(config.thumbCacheDir, { recursive: true });
 const FFMPEG_BIN =
   ['/usr/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg'].find((p) => fs.existsSync(p)) || 'ffmpeg';
+const TAR_BIN = ['/usr/bin/tar', '/bin/tar', '/opt/homebrew/bin/gtar'].find((p) => fs.existsSync(p)) || 'tar';
 const MAX_CONCURRENT_THUMBS = 4;
 let activeThumbJobs = 0;
 const thumbWaitQueue = [];
@@ -160,7 +191,17 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function checkBuiltInAuth(req, res) {
+function isPublicRoute(pathname) {
+  if (pathname === '/api/health') return true;
+  if (pathname === '/assets/logo-dark') return true;
+  if (pathname === '/css/styles.css' || pathname === '/js/format.js' || pathname === '/js/share.js') return true;
+  if (pathname.startsWith('/s/') && pathname.length > 3) return true;
+  if (pathname.startsWith('/api/public/shares/')) return true;
+  return false;
+}
+
+function checkBuiltInAuth(req, res, pathname) {
+  if (isPublicRoute(pathname)) return true;
   if (!config.authUser || !config.authPass) return true;
   const header = req.headers.authorization || '';
   if (header.startsWith('Basic ')) {
@@ -336,7 +377,7 @@ function s3Request({ method, bucket = '', key = '', queryParams = {}, headers = 
         path: requestPath,
         method,
         headers: outHeaders,
-        timeout: 180_000,
+        timeout: 300_000,
       },
       (res) => {
         if (rawStream) {
@@ -446,7 +487,6 @@ async function getOrCreateVideoThumbnail(bucket, key, etag = '') {
 
     const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp.jpg`;
     try {
-      // 1. Capa irmã na mesma pasta (ex.: capa.jpg ao lado de video.mp4)
       const siblingKey = findSiblingCoverKey(bucket, key);
       if (siblingKey) {
         const imgRes = await s3Request({ method: 'GET', bucket, key: siblingKey });
@@ -466,10 +506,8 @@ async function getOrCreateVideoThumbnail(bucket, key, etag = '') {
         }
       }
 
-      // Usa endpoint interno (loopback 127.0.0.1:3900 quando no servidor -> milissegundos!)
       const presignedInternal = createPresignedUrl(bucket, key, 600, false, true);
 
-      // 2. Capa embutida nos metadados (attached_pic)
       const gotAttached = await runFfmpeg(
         ['-y', '-v', 'error', '-user_agent', 'Mozilla/5.0', '-i', presignedInternal, '-map', '0:v:m:attached_pic', '-frames:v', '1', '-vf', 'scale=480:-2', '-q:v', '4', tmpPath],
         12_000
@@ -479,7 +517,6 @@ async function getOrCreateVideoThumbnail(bucket, key, etag = '') {
         return cachePath;
       }
 
-      // 3. Quadro 0 do vídeo (fallback em 1,2s se quadro 0 for tela preta < 2.5 KB)
       const gotFrame0 = await runFfmpeg(
         ['-y', '-v', 'error', '-user_agent', 'Mozilla/5.0', '-i', presignedInternal, '-map', '0:v:0', '-frames:v', '1', '-vf', 'scale=480:-2', '-q:v', '4', tmpPath],
         20_000
@@ -528,7 +565,7 @@ function detectCategory(key) {
   if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'heic', 'avif'].includes(ext)) return 'image';
   if (['mp3', 'wav', 'm4a', 'ogg', 'aac', 'flac'].includes(ext)) return 'audio';
   if (['pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'csv', 'tsv'].includes(ext)) return 'document';
-  if (['zst', 'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'sqlite', 'db', 'sql', 'bundle'].includes(ext)) return 'backup';
+  if (['zst', 'tzst', 'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'txz', '7z', 'rar', 'sqlite', 'db', 'sql', 'bundle'].includes(ext)) return 'backup';
   if (['md', 'txt', 'json', 'yaml', 'yml', 'toml', 'js', 'mjs', 'ts', 'py', 'sh', 'html', 'css', 'xml', 'log', 'env'].includes(ext)) return 'code';
   return 'other';
 }
@@ -609,7 +646,6 @@ function matchesRule(rule, obj) {
 }
 
 function classifyProject(obj) {
-  // 1. Regras customizadas do usuário (projects.json)
   for (const rule of customProjectRules) {
     if (matchesRule(rule, obj)) {
       return {
@@ -622,7 +658,6 @@ function classifyProject(obj) {
     }
   }
 
-  // 2. Descoberta automática por pasta de 1º nível ou nome do bucket
   const { bucket, key } = obj;
   const segments = key.split('/').filter(Boolean);
   if (segments.length > 1) {
@@ -662,7 +697,7 @@ async function listBuckets() {
   });
 }
 
-async function listAllObjectsInBucket(bucket) {
+async function listObjectsInBucket(bucket, prefix = '') {
   const objects = [];
   let continuationToken = null;
   let pages = 0;
@@ -670,6 +705,7 @@ async function listAllObjectsInBucket(bucket) {
   while (pages < 100) {
     pages += 1;
     const queryParams = { 'list-type': '2', 'max-keys': '1000' };
+    if (prefix) queryParams.prefix = prefix;
     if (continuationToken) queryParams['continuation-token'] = continuationToken;
 
     const res = await s3Request({ method: 'GET', bucket, queryParams });
@@ -704,10 +740,702 @@ async function listAllObjectsInBucket(bucket) {
   return objects;
 }
 
+async function listAllObjectsInBucket(bucket) {
+  return listObjectsInBucket(bucket, '');
+}
+
+// ---------------------------------------------------------------------------
+// 7. Streaming ZIP Nativo (Zero Dependências, Zero Disco, UTF-8 + CRC32 SIMD)
+// ---------------------------------------------------------------------------
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function updateCrc32(buf, prev = 0) {
+  if (typeof zlib.crc32 === 'function') {
+    return zlib.crc32(buf, prev) >>> 0;
+  }
+  let crc = (prev ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function dateToDos(dateInput) {
+  const d = dateInput ? new Date(dateInput) : new Date();
+  const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+  const year = Math.max(1980, Math.min(2107, valid.getFullYear()));
+  const dosDate = ((year - 1980) << 9) | ((valid.getMonth() + 1) << 5) | valid.getDate();
+  const dosTime = (valid.getHours() << 11) | (valid.getMinutes() << 5) | (valid.getSeconds() >> 1);
+  return { dosDate: dosDate & 0xffff, dosTime: dosTime & 0xffff };
+}
+
+async function writeChunkSafe(res, buf) {
+  if (res.writableEnded || res.destroyed) return;
+  if (!res.write(buf)) {
+    await once(res, 'drain');
+  }
+}
+
+function deduplicateZipPaths(rawItems) {
+  const used = new Set();
+  return rawItems.map((item) => {
+    let clean = String(item.archivePath || path.posix.basename(item.key) || 'arquivo')
+      .replace(/^\/+/, '')
+      .replace(/\.\.+/g, '_')
+      .replace(/\\/g, '/');
+    if (!clean) clean = 'arquivo';
+
+    if (!used.has(clean)) {
+      used.add(clean);
+      return { ...item, archivePath: clean };
+    }
+    const ext = path.posix.extname(clean);
+    const stem = ext ? clean.slice(0, -ext.length) : clean;
+    let idx = 2;
+    while (used.has(`${stem} (${idx})${ext}`)) idx += 1;
+    const next = `${stem} (${idx})${ext}`;
+    used.add(next);
+    return { ...item, archivePath: next };
+  });
+}
+
+async function streamObjectsAsZip(res, zipFilename, rawItems) {
+  const items = deduplicateZipPaths(rawItems);
+  const safeName = String(zipFilename || 'arquivos.zip')
+    .replace(/["\\/\r\n]+/g, '_')
+    .replace(/\.zip$/i, '') + '.zip';
+
+  res.writeHead(200, {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+    'Cache-Control': 'no-store',
+    'X-Accel-Buffering': 'no',
+  });
+
+  const centralRecords = [];
+  let offset = 0;
+
+  for (const item of items) {
+    if (res.writableEnded || res.destroyed) return;
+
+    const upstream = await s3Request({
+      method: 'GET',
+      bucket: item.bucket,
+      key: item.key,
+      rawStream: true,
+    }).catch(() => null);
+
+    if (!upstream || upstream.status >= 400) {
+      if (upstream?.stream) upstream.stream.resume();
+      continue;
+    }
+
+    const nameBuf = Buffer.from(item.archivePath, 'utf8');
+    const { dosDate, dosTime } = dateToDos(item.lastModified || upstream.headers['last-modified']);
+    const localHeaderOffset = offset;
+
+    // Local File Header (STORE = 0, bit 3 data descriptor + bit 11 UTF-8 => 0x0808)
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x0808, 6);
+    lfh.writeUInt16LE(0, 8);
+    lfh.writeUInt16LE(dosTime, 10);
+    lfh.writeUInt16LE(dosDate, 12);
+    lfh.writeUInt32LE(0, 14);
+    lfh.writeUInt32LE(0, 18);
+    lfh.writeUInt32LE(0, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+
+    await writeChunkSafe(res, lfh);
+    await writeChunkSafe(res, nameBuf);
+    offset += lfh.length + nameBuf.length;
+
+    let crc = 0;
+    let fileBytes = 0;
+    for await (const chunk of upstream.stream) {
+      if (res.writableEnded || res.destroyed) {
+        upstream.stream.destroy();
+        return;
+      }
+      crc = updateCrc32(chunk, crc);
+      fileBytes += chunk.length;
+      offset += chunk.length;
+      await writeChunkSafe(res, chunk);
+    }
+
+    const size32 = fileBytes > 0xffffffff ? 0xffffffff : fileBytes >>> 0;
+    const dd = Buffer.alloc(16);
+    dd.writeUInt32LE(0x08074b50, 0);
+    dd.writeUInt32LE(crc >>> 0, 4);
+    dd.writeUInt32LE(size32, 8);
+    dd.writeUInt32LE(size32, 12);
+    await writeChunkSafe(res, dd);
+    offset += dd.length;
+
+    centralRecords.push({
+      nameBuf,
+      dosTime,
+      dosDate,
+      crc: crc >>> 0,
+      size32,
+      offset32: localHeaderOffset > 0xffffffff ? 0xffffffff : localHeaderOffset >>> 0,
+    });
+  }
+
+  const centralDirOffset = offset;
+  let centralDirSize = 0;
+
+  for (const rec of centralRecords) {
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0x0808, 8);
+    cdh.writeUInt16LE(0, 10);
+    cdh.writeUInt16LE(rec.dosTime, 12);
+    cdh.writeUInt16LE(rec.dosDate, 14);
+    cdh.writeUInt32LE(rec.crc, 16);
+    cdh.writeUInt32LE(rec.size32, 20);
+    cdh.writeUInt32LE(rec.size32, 24);
+    cdh.writeUInt16LE(rec.nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE(0, 38);
+    cdh.writeUInt32LE(rec.offset32, 42);
+
+    await writeChunkSafe(res, cdh);
+    await writeChunkSafe(res, rec.nameBuf);
+    centralDirSize += cdh.length + rec.nameBuf.length;
+  }
+
+  const count16 = Math.min(0xffff, centralRecords.length);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(count16, 8);
+  eocd.writeUInt16LE(count16, 10);
+  eocd.writeUInt32LE(centralDirSize >>> 0, 12);
+  eocd.writeUInt32LE(centralDirOffset > 0xffffffff ? 0xffffffff : centralDirOffset >>> 0, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  await writeChunkSafe(res, eocd);
+  res.end();
+}
+
+// ---------------------------------------------------------------------------
+// 8. Links Curtos de Entrega & Recebimento (/s/:code)
+// ---------------------------------------------------------------------------
+const SHARE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+
+function generateShareCode(len = 8) {
+  const bytes = crypto.randomBytes(len);
+  let out = '';
+  for (let i = 0; i < len; i += 1) {
+    out += SHARE_ALPHABET[bytes[i] % SHARE_ALPHABET.length];
+  }
+  return out;
+}
+
+function loadSharesStore() {
+  try {
+    if (fs.existsSync(config.sharesFilePath)) {
+      const parsed = JSON.parse(fs.readFileSync(config.sharesFilePath, 'utf8'));
+      if (Array.isArray(parsed.shares)) return parsed.shares;
+    }
+  } catch (err) {
+    console.warn('[Garage Drive] Erro ao ler shares.json:', err.message);
+  }
+  return [];
+}
+
+let sharesMemory = loadSharesStore();
+
+function saveSharesStore() {
+  try {
+    const tmp = `${config.sharesFilePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ shares: sharesMemory }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, config.sharesFilePath);
+  } catch (err) {
+    console.error('[Garage Drive] Falha ao persistir shares.json:', err.message);
+  }
+}
+
+function computeShareExpiresAt(expiresIn) {
+  if (!expiresIn || expiresIn === 'never' || expiresIn === '0') return null;
+  const presets = {
+    '1h': 3600,
+    '24h': 86400,
+    '7d': 7 * 86400,
+    '30d': 30 * 86400,
+  };
+  const sec = presets[String(expiresIn)] || Number(expiresIn);
+  if (!sec || Number.isNaN(sec) || sec <= 0) return null;
+  return new Date(Date.now() + sec * 1000).toISOString();
+}
+
+function isShareExpired(share) {
+  if (!share.expiresAt) return false;
+  return Date.now() > Date.parse(share.expiresAt);
+}
+
+function getBaseOrigin(req) {
+  if (config.publicDriveUrl) return config.publicDriveUrl;
+  const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || `${config.host}:${config.port}`).split(',')[0].trim();
+  return `${proto}://${host}`;
+}
+
+function sanitizeUploadRelPath(raw) {
+  const cleaned = String(raw || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => seg.trim())
+    .filter((seg) => seg && seg !== '.' && seg !== '..');
+  return cleaned.join('/');
+}
+
+async function resolveShareObjects(share) {
+  if (share.kind === 'file') {
+    const list = await listObjectsInBucket(share.bucket, share.key);
+    const exact = list.find((o) => o.key === share.key && !o.isFolderMarker);
+    return exact ? [exact] : [];
+  }
+  if (share.kind === 'folder' || share.kind === 'drop') {
+    const prefix = share.prefix || '';
+    const list = await listObjectsInBucket(share.bucket, prefix);
+    return list.filter((o) => !o.isFolderMarker && o.key.startsWith(prefix));
+  }
+  if (share.kind === 'collection' && Array.isArray(share.items)) {
+    const byBucket = new Map();
+    for (const it of share.items) {
+      if (!it?.bucket || !it?.key) continue;
+      if (!byBucket.has(it.bucket)) byBucket.set(it.bucket, new Set());
+      byBucket.get(it.bucket).add(it.key);
+    }
+    const found = [];
+    for (const [bName, keySet] of byBucket.entries()) {
+      const bObjs = await listAllObjectsInBucket(bName).catch(() => []);
+      for (const o of bObjs) {
+        if (!o.isFolderMarker && keySet.has(o.key)) found.push(o);
+      }
+    }
+    return found;
+  }
+  return [];
+}
+
+function isObjectAllowedByShare(share, bucket, key) {
+  if (!bucket || !key || key.includes('..')) return false;
+  if (share.kind === 'file') {
+    return share.bucket === bucket && share.key === key;
+  }
+  if (share.kind === 'folder' || share.kind === 'drop') {
+    const prefix = share.prefix || '';
+    return share.bucket === bucket && key.startsWith(prefix);
+  }
+  if (share.kind === 'collection' && Array.isArray(share.items)) {
+    return share.items.some((it) => it.bucket === bucket && it.key === key);
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// 9. Inspetor de Arquivos Compactados (.zip via HTTP Range & .tar.zst/.tar.gz via Stream)
+// ---------------------------------------------------------------------------
+function detectArchiveFormat(key) {
+  const lower = String(key || '').toLowerCase();
+  if (lower.endsWith('.zip')) return 'zip';
+  if (lower.endsWith('.tar.zst') || lower.endsWith('.tzst')) return 'tar.zst';
+  if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) return 'tar.gz';
+  if (lower.endsWith('.tar.xz') || lower.endsWith('.txz')) return 'tar.xz';
+  if (lower.endsWith('.tar.bz2') || lower.endsWith('.tbz2')) return 'tar.bz2';
+  if (lower.endsWith('.tar')) return 'tar';
+  return null;
+}
+
+function tarCompressionArgs(format) {
+  switch (format) {
+    case 'tar.zst':
+      return ['--zstd'];
+    case 'tar.gz':
+      return ['-z'];
+    case 'tar.xz':
+      return ['-J'];
+    case 'tar.bz2':
+      return ['-j'];
+    default:
+      return [];
+  }
+}
+
+async function inspectZipViaRange(bucket, key) {
+  const headRes = await s3Request({ method: 'HEAD', bucket, key });
+  if (headRes.status >= 400) throw parseS3Error(headRes);
+  const totalSize = Number(headRes.headers['content-length'] || 0);
+  if (totalSize < 22) throw new Error('Arquivo ZIP vazio ou inválido.');
+
+  const tailLen = Math.min(totalSize, 131072);
+  const tailStart = totalSize - tailLen;
+  const tailRes = await s3Request({
+    method: 'GET',
+    bucket,
+    key,
+    headers: { range: `bytes=${tailStart}-${totalSize - 1}` },
+  });
+  if (tailRes.status >= 400) throw parseS3Error(tailRes);
+  const tail = tailRes.body;
+
+  let eocdPos = -1;
+  for (let i = tail.length - 22; i >= 0; i -= 1) {
+    if (tail.readUInt32LE(i) === 0x06054b50) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos === -1) throw new Error('Diretório central do ZIP não encontrado.');
+
+  let cdSize = tail.readUInt32LE(eocdPos + 12);
+  let cdOffset = tail.readUInt32LE(eocdPos + 16);
+
+  // Suporte ZIP64 EOCD Locator (20 bytes antes do EOCD)
+  if ((cdOffset === 0xffffffff || cdSize === 0xffffffff) && eocdPos >= 20 && tail.readUInt32LE(eocdPos - 20) === 0x07064b50) {
+    const zip64EocdOffset = Number(tail.readBigUInt64LE(eocdPos - 12));
+    const z64Res = await s3Request({
+      method: 'GET',
+      bucket,
+      key,
+      headers: { range: `bytes=${zip64EocdOffset}-${zip64EocdOffset + 55}` },
+    });
+    if (z64Res.status < 400 && z64Res.body.length >= 56 && z64Res.body.readUInt32LE(0) === 0x06064b50) {
+      cdSize = Number(z64Res.body.readBigUInt64LE(40));
+      cdOffset = Number(z64Res.body.readBigUInt64LE(48));
+    }
+  }
+
+  let cdBuf;
+  if (cdOffset >= tailStart && cdOffset + cdSize <= totalSize) {
+    cdBuf = tail.subarray(cdOffset - tailStart, cdOffset - tailStart + cdSize);
+  } else {
+    const cdRes = await s3Request({
+      method: 'GET',
+      bucket,
+      key,
+      headers: { range: `bytes=${cdOffset}-${cdOffset + cdSize - 1}` },
+    });
+    if (cdRes.status >= 400) throw parseS3Error(cdRes);
+    cdBuf = cdRes.body;
+  }
+
+  const entries = [];
+  let totalUncompressedBytes = 0;
+  let totalFiles = 0;
+  let ptr = 0;
+
+  while (ptr + 46 <= cdBuf.length) {
+    if (cdBuf.readUInt32LE(ptr) !== 0x02014b50) break;
+    const method = cdBuf.readUInt16LE(ptr + 10);
+    let compSize = cdBuf.readUInt32LE(ptr + 20);
+    let uncompSize = cdBuf.readUInt32LE(ptr + 24);
+    const nameLen = cdBuf.readUInt16LE(ptr + 28);
+    const extraLen = cdBuf.readUInt16LE(ptr + 30);
+    const commentLen = cdBuf.readUInt16LE(ptr + 32);
+    let localOffset = cdBuf.readUInt32LE(ptr + 42);
+
+    const name = cdBuf.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8');
+    const extraBuf = cdBuf.subarray(ptr + 46 + nameLen, ptr + 46 + nameLen + extraLen);
+
+    // Parse campo extra ZIP64 (0x0001) quando aplicável
+    if (uncompSize === 0xffffffff || compSize === 0xffffffff || localOffset === 0xffffffff) {
+      let ep = 0;
+      while (ep + 4 <= extraBuf.length) {
+        const headerId = extraBuf.readUInt16LE(ep);
+        const dataSize = extraBuf.readUInt16LE(ep + 2);
+        if (headerId === 0x0001) {
+          let zp = ep + 4;
+          if (uncompSize === 0xffffffff && zp + 8 <= ep + 4 + dataSize) {
+            uncompSize = Number(extraBuf.readBigUInt64LE(zp));
+            zp += 8;
+          }
+          if (compSize === 0xffffffff && zp + 8 <= ep + 4 + dataSize) {
+            compSize = Number(extraBuf.readBigUInt64LE(zp));
+            zp += 8;
+          }
+          if (localOffset === 0xffffffff && zp + 8 <= ep + 4 + dataSize) {
+            localOffset = Number(extraBuf.readBigUInt64LE(zp));
+          }
+          break;
+        }
+        ep += 4 + dataSize;
+      }
+    }
+
+    const isDir = name.endsWith('/');
+    if (!isDir) {
+      totalFiles += 1;
+      totalUncompressedBytes += uncompSize;
+      if (entries.length < 3000) {
+        entries.push({
+          path: name,
+          size: uncompSize,
+          compressedSize: compSize,
+          method,
+          offset: localOffset,
+        });
+      }
+    }
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+
+  return {
+    format: 'zip',
+    totalFiles,
+    totalUncompressedBytes,
+    truncated: totalFiles > entries.length,
+    entries,
+  };
+}
+
+async function extractZipSingleEntry(res, bucket, key, entryPath) {
+  const info = await inspectZipViaRange(bucket, key);
+  const target = info.entries.find((e) => e.path === entryPath);
+  if (!target) {
+    sendJson(res, 404, { error: 'Arquivo não encontrado dentro deste ZIP.' });
+    return;
+  }
+  if (target.method !== 0 && target.method !== 8) {
+    sendJson(res, 400, { error: `Método de compressão ZIP (${target.method}) não suportado para extração direta.` });
+    return;
+  }
+
+  const hdrRes = await s3Request({
+    method: 'GET',
+    bucket,
+    key,
+    headers: { range: `bytes=${target.offset}-${target.offset + 29}` },
+  });
+  if (hdrRes.status >= 400 || hdrRes.body.length < 30 || hdrRes.body.readUInt32LE(0) !== 0x04034b50) {
+    throw new Error('Cabeçalho local do ZIP inválido.');
+  }
+
+  const lfhNameLen = hdrRes.body.readUInt16LE(26);
+  const lfhExtraLen = hdrRes.body.readUInt16LE(28);
+  const dataStart = target.offset + 30 + lfhNameLen + lfhExtraLen;
+  const filename = path.posix.basename(entryPath).replace(/["\\]/g, '_') || 'extraido.bin';
+
+  if (target.compressedSize === 0) {
+    res.writeHead(200, {
+      'Content-Type': guessMimeType(filename),
+      'Content-Length': '0',
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+    });
+    res.end();
+    return;
+  }
+
+  const dataEnd = dataStart + target.compressedSize - 1;
+  const upstream = await s3Request({
+    method: 'GET',
+    bucket,
+    key,
+    headers: { range: `bytes=${dataStart}-${dataEnd}` },
+    rawStream: true,
+  });
+  if (upstream.status >= 400) {
+    upstream.stream.resume();
+    throw new Error(`Falha ao ler intervalo do S3 (${upstream.status}).`);
+  }
+
+  res.writeHead(200, {
+    'Content-Type': guessMimeType(filename),
+    'Content-Length': String(target.size),
+    'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+    'Cache-Control': 'no-store',
+  });
+
+  if (target.method === 0) {
+    upstream.stream.pipe(res);
+  } else {
+    const inflater = zlib.createInflateRaw();
+    inflater.on('error', () => res.destroy());
+    upstream.stream.pipe(inflater).pipe(res);
+  }
+}
+
+async function inspectTarViaStream(bucket, key, format) {
+  const upstream = await s3Request({ method: 'GET', bucket, key, rawStream: true });
+  if (upstream.status >= 400) {
+    upstream.stream.resume();
+    throw new Error(`Falha ao ler arquivo tar do S3 (${upstream.status}).`);
+  }
+
+  const args = [...tarCompressionArgs(format), '-tvf', '-'];
+  return new Promise((resolve, reject) => {
+    const proc = spawn(TAR_BIN, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const entries = [];
+    let totalFiles = 0;
+    let totalUncompressedBytes = 0;
+    let remainder = '';
+    let stderrText = '';
+
+    proc.stdin.on('error', () => {});
+    upstream.stream.pipe(proc.stdin);
+
+    proc.stderr.on('data', (d) => {
+      if (stderrText.length < 4096) stderrText += d.toString('utf8');
+    });
+
+    const parseLine = (line) => {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('d') || trimmed.startsWith('l')) return;
+      // Suporta formato GNU tar (-tv: perms owner/group size YYYY-MM-DD HH:MM path)
+      // e BSD tar (macOS: perms links owner group size Mon DD HH:MM path)
+      const gnuMatch = trimmed.match(/^\S+\s+\S+\s+(\d+)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/);
+      const bsdMatch = !gnuMatch ? trimmed.match(/^\S+\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\d+\s+[\d:]+\s+(.+)$/) : null;
+      const m = gnuMatch || bsdMatch;
+      if (!m) return;
+      const size = Number(m[1] || 0);
+      const entryPath = m[2].replace(/^\.\//, '');
+      if (!entryPath || entryPath.endsWith('/')) return;
+      totalFiles += 1;
+      totalUncompressedBytes += size;
+      if (entries.length < 3000) {
+        entries.push({ path: entryPath, size });
+      }
+    };
+
+    proc.stdout.on('data', (chunk) => {
+      const text = remainder + chunk.toString('utf8');
+      const lines = text.split(/\r?\n/);
+      remainder = lines.pop() || '';
+      for (const l of lines) parseLine(l);
+    });
+
+    proc.on('error', (err) => {
+      upstream.stream.destroy();
+      reject(err);
+    });
+
+    proc.on('close', (code) => {
+      if (remainder) parseLine(remainder);
+      if (code !== 0 && totalFiles === 0) {
+        reject(new Error(`Falha ao inspecionar arquivo (${format}): ${stderrText.trim() || `código ${code}`}`));
+        return;
+      }
+      resolve({
+        format,
+        totalFiles,
+        totalUncompressedBytes,
+        truncated: totalFiles > entries.length,
+        entries,
+      });
+    });
+  });
+}
+
+async function getArchiveListingCached(bucket, key, etag = '') {
+  const format = detectArchiveFormat(key);
+  if (!format) throw new Error('Formato não suportado para inspeção. Use .zip, .tar.zst, .tar.gz ou .tar.');
+
+  const cacheKey = sha256Hex(`archive-v1\0${bucket}\0${key}\0${etag}`);
+  const cacheFile = path.join(config.thumbCacheDir, `archive-${cacheKey}.json`);
+  if (fs.existsSync(cacheFile)) {
+    try {
+      return JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    } catch {
+      // recria se inválido
+    }
+  }
+
+  const listing = format === 'zip' ? await inspectZipViaRange(bucket, key) : await inspectTarViaStream(bucket, key, format);
+  try {
+    fs.writeFileSync(cacheFile, JSON.stringify(listing));
+  } catch {
+    // cache opcional
+  }
+  return listing;
+}
+
+async function extractTarSingleEntry(res, bucket, key, format, entryPath) {
+  const upstream = await s3Request({ method: 'GET', bucket, key, rawStream: true });
+  if (upstream.status >= 400) {
+    upstream.stream.resume();
+    sendJson(res, upstream.status, { error: `Falha ao abrir arquivo no S3 (${upstream.status}).` });
+    return;
+  }
+
+  const fastStopArgs = process.platform === 'linux' ? ['--occurrence=1'] : process.platform === 'darwin' ? ['-q'] : [];
+  // Tenta extrair tanto path exato quanto ./path (muitos tars são criados com prefixo ./)
+  const cleanEntry = entryPath.replace(/^\.\//, '');
+  const args = [...tarCompressionArgs(format), ...fastStopArgs, '-xOf', '-', '--', cleanEntry];
+  const filename = path.posix.basename(cleanEntry).replace(/["\\]/g, '_') || 'extraido.bin';
+
+  const proc = spawn(TAR_BIN, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  let headersSent = false;
+  let stderrMsg = '';
+
+  proc.stdin.on('error', () => {});
+  upstream.stream.pipe(proc.stdin);
+
+  proc.stderr.on('data', (c) => {
+    if (stderrMsg.length < 2048) stderrMsg += c.toString('utf8');
+  });
+
+  proc.stdout.on('data', (chunk) => {
+    if (!headersSent) {
+      headersSent = true;
+      res.writeHead(200, {
+        'Content-Type': guessMimeType(filename),
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+        'Cache-Control': 'no-store',
+      });
+    }
+    res.write(chunk);
+  });
+
+  proc.on('close', (code) => {
+    upstream.stream.destroy();
+    if (!headersSent) {
+      if (code === 0) {
+        res.writeHead(200, {
+          'Content-Type': guessMimeType(filename),
+          'Content-Length': '0',
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+        });
+        res.end();
+      } else {
+        sendJson(res, 404, { error: `Não foi possível extrair "${cleanEntry}": ${stderrMsg.trim() || 'item não encontrado'}` });
+      }
+      return;
+    }
+    res.end();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 10. Overview Builder
+// ---------------------------------------------------------------------------
 async function buildOverview(forceRefresh = false) {
   const now = Date.now();
   if (!forceRefresh && overviewCache.data && now - overviewCache.ts < OVERVIEW_CACHE_TTL_MS) {
-    return overviewCache.data;
+    return {
+      ...overviewCache.data,
+      sharesCount: sharesMemory.filter((s) => !isShareExpired(s)).length,
+    };
   }
 
   const buckets = await listBuckets();
@@ -755,6 +1483,7 @@ async function buildOverview(forceRefresh = false) {
       const proj = classifyProject(obj);
       obj.projectId = proj.id;
       obj.projectName = proj.name;
+      obj.inspectableArchive = Boolean(detectArchiveFormat(obj.key));
       allObjects.push(obj);
 
       if (!projectMap.has(proj.id)) {
@@ -830,6 +1559,7 @@ async function buildOverview(forceRefresh = false) {
       bytes: totalBytes,
       categories: categoryTotals,
     },
+    sharesCount: sharesMemory.filter((s) => !isShareExpired(s)).length,
     buckets: bucketStats,
     projects,
     objects: allObjects,
@@ -861,9 +1591,6 @@ async function uploadSingleStreamToS3(req, bucket, key, contentType) {
   return { size: body.length, sha256, etag, multipart: false };
 }
 
-// ---------------------------------------------------------------------------
-// 7. Helpers HTTP & Assets Estáticos
-// ---------------------------------------------------------------------------
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -871,6 +1598,19 @@ function sendJson(res, status, payload) {
     'Cache-Control': 'no-store',
   });
   res.end(body);
+}
+
+async function readJsonOrFormPayload(req) {
+  const buf = await readStreamBuffer(req);
+  if (buf.length === 0) return {};
+  const raw = buf.toString('utf8');
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (ct.includes('application/x-www-form-urlencoded')) {
+    const params = new URLSearchParams(raw);
+    const payload = params.get('payload');
+    return payload ? JSON.parse(payload) : Object.fromEntries(params.entries());
+  }
+  return JSON.parse(raw);
 }
 
 async function readJsonBody(req) {
@@ -892,47 +1632,95 @@ function resolveLogoAsset() {
   return { file: path.join(__dirname, 'assets', 'logo-dark.svg'), mime: 'image/svg+xml' };
 }
 
+async function streamS3ObjectHttp(req, res, bucket, key, download = false) {
+  const forwardHeaders = {};
+  if (req.headers.range) forwardHeaders.range = req.headers.range;
+
+  const upstream = await s3Request({
+    method: 'GET',
+    bucket,
+    key,
+    headers: forwardHeaders,
+    rawStream: true,
+  });
+
+  const outHeaders = {
+    'Content-Type':
+      upstream.headers['content-type'] && upstream.headers['content-type'] !== 'application/octet-stream'
+        ? upstream.headers['content-type']
+        : guessMimeType(key),
+    'Accept-Ranges': upstream.headers['accept-ranges'] || 'bytes',
+  };
+  if (upstream.headers['content-length']) outHeaders['Content-Length'] = upstream.headers['content-length'];
+  if (upstream.headers['content-range']) outHeaders['Content-Range'] = upstream.headers['content-range'];
+  if (upstream.headers['etag']) outHeaders['ETag'] = upstream.headers['etag'];
+  if (download) {
+    const filename = path.posix.basename(key).replace(/["\\]/g, '_');
+    outHeaders['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`;
+  } else {
+    outHeaders['Content-Disposition'] = 'inline';
+  }
+
+  res.writeHead(upstream.status, outHeaders);
+  upstream.stream.pipe(res);
+}
+
 const STATIC_FILES = {
   '/': { file: path.join(__dirname, 'index.html'), mime: 'text/html; charset=utf-8' },
   '/index.html': { file: path.join(__dirname, 'index.html'), mime: 'text/html; charset=utf-8' },
+  '/share.html': { file: path.join(__dirname, 'share.html'), mime: 'text/html; charset=utf-8' },
   '/css/styles.css': { file: path.join(__dirname, 'css', 'styles.css'), mime: 'text/css; charset=utf-8' },
   '/js/format.js': { file: path.join(__dirname, 'js', 'format.js'), mime: 'application/javascript; charset=utf-8' },
   '/js/api.js': { file: path.join(__dirname, 'js', 'api.js'), mime: 'application/javascript; charset=utf-8' },
   '/js/ui.js': { file: path.join(__dirname, 'js', 'ui.js'), mime: 'application/javascript; charset=utf-8' },
   '/js/app.js': { file: path.join(__dirname, 'js', 'app.js'), mime: 'application/javascript; charset=utf-8' },
+  '/js/share.js': { file: path.join(__dirname, 'js', 'share.js'), mime: 'application/javascript; charset=utf-8' },
 };
 
 // ---------------------------------------------------------------------------
-// 8. Router Principal
+// 11. Router Principal
 // ---------------------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
   try {
     const urlObj = new URL(req.url || '/', `http://${config.host}:${config.port}`);
     const pathname = urlObj.pathname;
 
-    // Health check liberado para monitoramento local (sem expor segredos)
+    // Health check liberado para monitoramento local
     if (req.method === 'GET' && pathname === '/api/health') {
       sendJson(res, 200, {
         ok: true,
         service: 'garage-drive',
+        version: '2.0.0',
         appName: config.appName,
         configured: Boolean(config.accessKeyId && config.secretAccessKey),
       });
       return;
     }
 
-    // Autenticação opcional embutida
-    if (!checkBuiltInAuth(req, res)) return;
+    // Autenticação embutida opcional (libera apenas rotas públicas /s/:code e /api/public/shares/*)
+    if (!checkBuiltInAuth(req, res, pathname)) return;
 
     // Logo (customizada via env ou SVG padrão open-source)
-    if (req.method === 'GET' && pathname === '/assets/logo-dark') {
+    if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/assets/logo-dark') {
       const logo = resolveLogoAsset();
       res.writeHead(200, { 'Content-Type': logo.mime, 'Cache-Control': 'public, max-age=86400' });
-      fs.createReadStream(logo.file).pipe(res);
+      if (req.method === 'HEAD') {
+        res.end();
+      } else {
+        fs.createReadStream(logo.file).pipe(res);
+      }
       return;
     }
 
-    // Static assets
+    // Página pública de Link Curto (/s/:code)
+    if (req.method === 'GET' && /^\/s\/[a-zA-Z0-9_-]{4,32}\/?$/.test(pathname)) {
+      const shareHtmlPath = path.join(__dirname, 'share.html');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      fs.createReadStream(shareHtmlPath).pipe(res);
+      return;
+    }
+
+    // Assets estáticos
     if (req.method === 'GET' && STATIC_FILES[pathname]) {
       const target = STATIC_FILES[pathname];
       if (!fs.existsSync(target.file)) {
@@ -955,11 +1743,452 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    // -----------------------------------------------------------------------
+    // Rotas Públicas de Links Curtos (/api/public/shares/:code/...)
+    // -----------------------------------------------------------------------
+    const pubShareMatch = pathname.match(/^\/api\/public\/shares\/([a-zA-Z0-9_-]{4,32})(?:\/([a-z-]+)(?:\/([a-z-]+))?)?$/);
+    if (pubShareMatch) {
+      const code = pubShareMatch[1];
+      const subAction = pubShareMatch[2] || '';
+      const subStep = pubShareMatch[3] || '';
+      const share = sharesMemory.find((s) => s.code === code);
+
+      if (!share) {
+        sendJson(res, 404, { error: 'Este link de compartilhamento não existe ou foi revogado.' });
+        return;
+      }
+      if (isShareExpired(share)) {
+        sendJson(res, 410, { error: 'Este link de compartilhamento expirou.' });
+        return;
+      }
+
+      // GET /api/public/shares/:code (metadados + lista de arquivos autorizados)
+      if (req.method === 'GET' && !subAction) {
+        if (urlObj.searchParams.get('countView') === '1') {
+          share.views = (share.views || 0) + 1;
+          saveSharesStore();
+        }
+        const files = await resolveShareObjects(share);
+        const strippedPrefix = share.kind === 'folder' || share.kind === 'drop' ? share.prefix || '' : '';
+        sendJson(res, 200, {
+          ok: true,
+          brand: {
+            appName: config.appName,
+            subtitle: config.brandSubtitle,
+          },
+          share: {
+            code: share.code,
+            kind: share.kind,
+            title: share.title,
+            note: share.note || '',
+            allowUpload: Boolean(share.kind === 'drop' || share.allowUpload),
+            createdAt: share.createdAt,
+            expiresAt: share.expiresAt,
+          },
+          files: files.map((f) => ({
+            bucket: f.bucket,
+            key: f.key,
+            name: f.name,
+            relPath: strippedPrefix && f.key.startsWith(strippedPrefix) ? f.key.slice(strippedPrefix.length) : f.name,
+            size: f.size,
+            lastModified: f.lastModified,
+            etag: f.etag,
+            category: f.category,
+          })),
+        });
+        return;
+      }
+
+      // GET /api/public/shares/:code/object?bucket=&key=&download=
+      if (req.method === 'GET' && subAction === 'object') {
+        const bucket = urlObj.searchParams.get('bucket') || share.bucket || '';
+        const key = urlObj.searchParams.get('key') || share.key || '';
+        if (!isObjectAllowedByShare(share, bucket, key)) {
+          sendJson(res, 403, { error: 'Acesso negado a este objeto.' });
+          return;
+        }
+        await streamS3ObjectHttp(req, res, bucket, key, urlObj.searchParams.get('download') === '1');
+        return;
+      }
+
+      // GET /api/public/shares/:code/thumb?bucket=&key=&etag=
+      if (req.method === 'GET' && subAction === 'thumb') {
+        const bucket = urlObj.searchParams.get('bucket') || share.bucket || '';
+        const key = urlObj.searchParams.get('key') || share.key || '';
+        const etag = urlObj.searchParams.get('etag') || '';
+        if (!isObjectAllowedByShare(share, bucket, key)) {
+          sendJson(res, 403, { error: 'Acesso negado.' });
+          return;
+        }
+        try {
+          const thumbPath = await getOrCreateVideoThumbnail(bucket, key, etag);
+          const stat = fs.statSync(thumbPath);
+          res.writeHead(200, {
+            'Content-Type': 'image/jpeg',
+            'Content-Length': String(stat.size),
+            'Cache-Control': 'public, max-age=86400',
+          });
+          fs.createReadStream(thumbPath).pipe(res);
+        } catch (err) {
+          sendJson(res, 404, { error: err.message });
+        }
+        return;
+      }
+
+      // GET /api/public/shares/:code/zip
+      if (req.method === 'GET' && subAction === 'zip') {
+        const files = await resolveShareObjects(share);
+        if (files.length === 0) {
+          sendJson(res, 404, { error: 'Nenhum arquivo disponível para download neste link.' });
+          return;
+        }
+        const strippedPrefix = share.kind === 'folder' || share.kind === 'drop' ? share.prefix || '' : '';
+        const zipItems = files.map((f) => ({
+          bucket: f.bucket,
+          key: f.key,
+          lastModified: f.lastModified,
+          archivePath: strippedPrefix && f.key.startsWith(strippedPrefix) ? f.key.slice(strippedPrefix.length) : f.name,
+        }));
+        await streamObjectsAsZip(res, `${share.title || share.code}.zip`, zipItems);
+        return;
+      }
+
+      // Upload público autorizado (Drop Request / pasta colaborativa)
+      if (subAction === 'upload' || subAction === 'multipart') {
+        if (!(share.kind === 'drop' || share.allowUpload) || !share.bucket) {
+          sendJson(res, 403, { error: 'Este link não permite envio de arquivos.' });
+          return;
+        }
+        const basePrefix = share.prefix || '';
+
+        if (req.method === 'POST' && subAction === 'upload') {
+          const safeRel = sanitizeUploadRelPath(urlObj.searchParams.get('relPath') || '');
+          if (!safeRel) {
+            sendJson(res, 400, { error: 'Nome de arquivo inválido.' });
+            return;
+          }
+          const targetKey = `${basePrefix}${safeRel}`;
+          const contentType = req.headers['x-file-content-type'] || guessMimeType(targetKey);
+          const result = await uploadSingleStreamToS3(req, share.bucket, targetKey, String(contentType));
+          overviewCache.ts = 0;
+          sendJson(res, 200, { ok: true, key: targetKey, ...result });
+          return;
+        }
+
+        if (subAction === 'multipart') {
+          if (req.method === 'POST' && subStep === 'init') {
+            const body = await readJsonBody(req);
+            const safeRel = sanitizeUploadRelPath(body.relPath || '');
+            if (!safeRel) {
+              sendJson(res, 400, { error: 'Nome de arquivo inválido.' });
+              return;
+            }
+            const targetKey = `${basePrefix}${safeRel}`;
+            const contentType = String(body.contentType || guessMimeType(targetKey));
+            const initRes = await s3Request({
+              method: 'POST',
+              bucket: share.bucket,
+              key: targetKey,
+              queryParams: { uploads: '' },
+              headers: { 'content-type': contentType },
+            });
+            if (initRes.status >= 400) throw parseS3Error(initRes);
+            const uploadId = xmlTag(initRes.text, 'UploadId');
+            sendJson(res, 200, { ok: true, uploadId, key: targetKey, partSize: MULTIPART_PART_SIZE });
+            return;
+          }
+
+          if (req.method === 'PUT' && subStep === 'part') {
+            const safeRel = sanitizeUploadRelPath(urlObj.searchParams.get('relPath') || '');
+            const uploadId = urlObj.searchParams.get('uploadId') || '';
+            const partNumber = urlObj.searchParams.get('partNumber') || '';
+            if (!safeRel || !uploadId || !partNumber) {
+              sendJson(res, 400, { error: 'Parâmetros obrigatórios ausentes.' });
+              return;
+            }
+            const targetKey = `${basePrefix}${safeRel}`;
+            const chunkBuf = await readStreamBuffer(req);
+            const upRes = await s3Request({
+              method: 'PUT',
+              bucket: share.bucket,
+              key: targetKey,
+              queryParams: { partNumber, uploadId },
+              body: chunkBuf,
+            });
+            if (upRes.status >= 400) throw parseS3Error(upRes);
+            const etag = (upRes.headers.etag || '').replace(/^"|"$/g, '');
+            sendJson(res, 200, { ok: true, partNumber: Number(partNumber), etag });
+            return;
+          }
+
+          if (req.method === 'POST' && subStep === 'complete') {
+            const body = await readJsonBody(req);
+            const safeRel = sanitizeUploadRelPath(body.relPath || '');
+            const uploadId = String(body.uploadId || '');
+            const parts = Array.isArray(body.parts) ? body.parts : [];
+            if (!safeRel || !uploadId || parts.length === 0) {
+              sendJson(res, 400, { error: 'Parâmetros incompletos.' });
+              return;
+            }
+            const targetKey = `${basePrefix}${safeRel}`;
+            parts.sort((a, b) => a.partNumber - b.partNumber);
+            const completeXml =
+              '<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>' +
+              parts.map((p) => `<Part><PartNumber>${Number(p.partNumber)}</PartNumber><ETag>"${String(p.etag).replace(/"/g, '')}"</ETag></Part>`).join('') +
+              '</CompleteMultipartUpload>';
+            const compRes = await s3Request({
+              method: 'POST',
+              bucket: share.bucket,
+              key: targetKey,
+              queryParams: { uploadId },
+              headers: { 'content-type': 'application/xml' },
+              body: completeXml,
+            });
+            if (compRes.status >= 400) throw parseS3Error(compRes);
+            overviewCache.ts = 0;
+            sendJson(res, 200, { ok: true, key: targetKey });
+            return;
+          }
+
+          if (req.method === 'POST' && subStep === 'abort') {
+            const body = await readJsonBody(req);
+            const safeRel = sanitizeUploadRelPath(body.relPath || '');
+            const uploadId = String(body.uploadId || '');
+            if (safeRel && uploadId) {
+              await s3Request({ method: 'DELETE', bucket: share.bucket, key: `${basePrefix}${safeRel}`, queryParams: { uploadId } }).catch(() => {});
+            }
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rotas Administrativas Autenticadas
+    // -----------------------------------------------------------------------
+
     // GET /api/overview
     if (req.method === 'GET' && pathname === '/api/overview') {
       const refresh = urlObj.searchParams.get('refresh') === '1';
       const overview = await buildOverview(refresh);
       sendJson(res, 200, overview);
+      return;
+    }
+
+    // GET / POST / DELETE /api/shares
+    if (pathname === '/api/shares' && req.method === 'GET') {
+      const origin = getBaseOrigin(req);
+      const list = sharesMemory
+        .slice()
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+        .map((s) => ({
+          ...s,
+          expired: isShareExpired(s),
+          shareUrl: `${origin}/s/${s.code}`,
+        }));
+      sendJson(res, 200, { ok: true, shares: list });
+      return;
+    }
+
+    if (pathname === '/api/shares' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const kind = String(body.kind || 'file');
+      if (!['file', 'folder', 'collection', 'drop'].includes(kind)) {
+        sendJson(res, 400, { error: 'Tipo de link inválido.' });
+        return;
+      }
+
+      let code = generateShareCode(8);
+      while (sharesMemory.some((s) => s.code === code)) code = generateShareCode(8);
+
+      const share = {
+        code,
+        kind,
+        title: String(body.title || '').trim() || 'Arquivos compartilhados',
+        note: String(body.note || '').trim(),
+        bucket: body.bucket ? String(body.bucket).trim() : null,
+        key: body.key ? String(body.key).replace(/^\/+/, '') : null,
+        prefix: body.prefix !== undefined && body.prefix !== null ? String(body.prefix).replace(/^\/+/, '') : null,
+        items: Array.isArray(body.items)
+          ? body.items.filter((i) => i?.bucket && i?.key).map((i) => ({ bucket: String(i.bucket), key: String(i.key) }))
+          : null,
+        allowUpload: Boolean(kind === 'drop' || body.allowUpload),
+        createdAt: new Date().toISOString(),
+        expiresAt: computeShareExpiresAt(body.expiresIn ?? '7d'),
+        views: 0,
+      };
+
+      if (share.prefix && !share.prefix.endsWith('/')) share.prefix += '/';
+      if ((kind === 'file' && (!share.bucket || !share.key)) || ((kind === 'folder' || kind === 'drop') && !share.bucket)) {
+        sendJson(res, 400, { error: 'Bucket/caminho obrigatório para criar este link.' });
+        return;
+      }
+      if (kind === 'collection' && (!share.items || share.items.length === 0)) {
+        sendJson(res, 400, { error: 'Selecione ao menos um arquivo para compartilhar.' });
+        return;
+      }
+
+      // Se for link de recebimento (drop), garante que a pasta exista no S3
+      if (kind === 'drop' && share.bucket && share.prefix) {
+        await s3Request({
+          method: 'PUT',
+          bucket: share.bucket,
+          key: `${share.prefix}.keep`,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+          body: '',
+        }).catch(() => {});
+      }
+
+      sharesMemory.push(share);
+      saveSharesStore();
+
+      const shareUrl = `${getBaseOrigin(req)}/s/${share.code}`;
+      sendJson(res, 201, { ok: true, share: { ...share, expired: false, shareUrl }, shareUrl });
+      return;
+    }
+
+    const delShareMatch = pathname.match(/^\/api\/shares\/([a-zA-Z0-9_-]{4,32})$/);
+    if (delShareMatch && req.method === 'DELETE') {
+      const code = delShareMatch[1];
+      const before = sharesMemory.length;
+      sharesMemory = sharesMemory.filter((s) => s.code !== code);
+      saveSharesStore();
+      sendJson(res, 200, { ok: true, removed: before - sharesMemory.length });
+      return;
+    }
+
+    // POST /api/zip (download em lote via JSON ou form-urlencoded para streaming nativo do navegador)
+    if (req.method === 'POST' && pathname === '/api/zip') {
+      const body = await readJsonOrFormPayload(req);
+      const zipEntries = [];
+
+      if (Array.isArray(body.items)) {
+        for (const it of body.items) {
+          if (!it?.bucket || !it?.key || !isValidBucketName(it.bucket)) continue;
+          zipEntries.push({
+            bucket: String(it.bucket),
+            key: String(it.key),
+            archivePath: it.archivePath || path.posix.basename(String(it.key)),
+          });
+        }
+      }
+
+      if (Array.isArray(body.folders)) {
+        for (const fl of body.folders) {
+          if (!fl?.bucket || !isValidBucketName(fl.bucket)) continue;
+          const pref = String(fl.prefix || '').replace(/^\/+/, '');
+          const folderLabel = pref ? pref.replace(/\/+$/, '').split('/').pop() : fl.bucket;
+          const objs = await listObjectsInBucket(fl.bucket, pref);
+          for (const o of objs) {
+            if (o.isFolderMarker) continue;
+            const rel = pref && o.key.startsWith(pref) ? o.key.slice(pref.length) : o.key;
+            zipEntries.push({
+              bucket: fl.bucket,
+              key: o.key,
+              lastModified: o.lastModified,
+              archivePath: `${folderLabel}/${rel}`,
+            });
+          }
+        }
+      }
+
+      if (zipEntries.length === 0) {
+        sendJson(res, 400, { error: 'Nenhum arquivo válido selecionado para gerar o ZIP.' });
+        return;
+      }
+
+      await streamObjectsAsZip(res, body.filename || 'selecao-drive.zip', zipEntries);
+      return;
+    }
+
+    // POST /api/bulk/delete
+    if (req.method === 'POST' && pathname === '/api/bulk/delete') {
+      const body = await readJsonBody(req);
+      const items = Array.isArray(body.items) ? body.items : [];
+      if (items.length === 0) {
+        sendJson(res, 400, { error: 'Nenhum item informado.' });
+        return;
+      }
+      let deleted = 0;
+      const errors = [];
+      const batchSize = 6;
+      for (let i = 0; i < items.length; i += batchSize) {
+        const slice = items.slice(i, i + batchSize);
+        await Promise.all(
+          slice.map(async (it) => {
+            if (!it?.bucket || !it?.key || !isValidBucketName(it.bucket)) return;
+            try {
+              const delRes = await s3Request({ method: 'DELETE', bucket: it.bucket, key: it.key });
+              if (delRes.status >= 400) throw parseS3Error(delRes);
+              deleted += 1;
+            } catch (err) {
+              errors.push(`${it.bucket}/${it.key}: ${err.message}`);
+            }
+          })
+        );
+      }
+      overviewCache.ts = 0;
+      sendJson(res, 200, { ok: true, deleted, errors });
+      return;
+    }
+
+    // POST /api/bulk/move
+    if (req.method === 'POST' && pathname === '/api/bulk/move') {
+      const body = await readJsonBody(req);
+      const items = Array.isArray(body.items) ? body.items : [];
+      const targetBucket = String(body.targetBucket || '').trim();
+      let targetPrefix = String(body.targetPrefix || '').trim().replace(/^\/+/, '');
+      if (targetPrefix && !targetPrefix.endsWith('/')) targetPrefix += '/';
+
+      if (!isValidBucketName(targetBucket) || items.length === 0) {
+        sendJson(res, 400, { error: 'Informe o bucket de destino e ao menos um arquivo.' });
+        return;
+      }
+
+      let moved = 0;
+      const errors = [];
+      for (const it of items) {
+        if (!it?.bucket || !it?.key || !isValidBucketName(it.bucket)) continue;
+        const baseName = path.posix.basename(it.key);
+        const destKey = `${targetPrefix}${baseName}`;
+        if (it.bucket === targetBucket && it.key === destKey) continue;
+
+        try {
+          const copyRes = await s3Request({
+            method: 'PUT',
+            bucket: targetBucket,
+            key: destKey,
+            headers: { 'x-amz-copy-source': encodeS3Path(it.bucket, it.key) },
+          });
+          if (copyRes.status >= 400) throw parseS3Error(copyRes);
+          const delRes = await s3Request({ method: 'DELETE', bucket: it.bucket, key: it.key });
+          if (delRes.status >= 400) throw parseS3Error(delRes);
+          moved += 1;
+        } catch (err) {
+          errors.push(`${it.bucket}/${it.key}: ${err.message}`);
+        }
+      }
+      overviewCache.ts = 0;
+      sendJson(res, 200, { ok: true, moved, errors, targetBucket, targetPrefix });
+      return;
+    }
+
+    // POST /api/bulk/presign
+    if (req.method === 'POST' && pathname === '/api/bulk/presign') {
+      const body = await readJsonBody(req);
+      const items = Array.isArray(body.items) ? body.items : [];
+      const expires = Number(body.expires || 86400);
+      const links = items
+        .filter((it) => it?.bucket && it?.key && isValidBucketName(it.bucket))
+        .map((it) => {
+          const pubBase = config.publicBucketUrls[it.bucket] ? String(config.publicBucketUrls[it.bucket]).replace(/\/+$/, '') : null;
+          const url = pubBase
+            ? `${pubBase}/${String(it.key).split('/').map(encodeURIComponent).join('/')}`
+            : createPresignedUrl(it.bucket, it.key, expires, false, false);
+          return { bucket: it.bucket, key: it.key, url };
+        });
+      sendJson(res, 200, { ok: true, links });
       return;
     }
 
@@ -978,6 +2207,48 @@ const server = http.createServer(async (req, res) => {
       overviewCache.ts = 0;
       sendJson(res, 201, { ok: true, name });
       return;
+    }
+
+    // Archive Inspector routes: /api/buckets/:bucket/archive/(list|extract)
+    const archMatch = pathname.match(/^\/api\/buckets\/([^/]+)\/archive\/(list|extract)$/);
+    if (archMatch) {
+      const bucket = decodeURIComponent(archMatch[1]);
+      const step = archMatch[2];
+      if (!isValidBucketName(bucket)) {
+        sendJson(res, 400, { error: 'Bucket inválido.' });
+        return;
+      }
+      const key = urlObj.searchParams.get('key') || '';
+      if (!key) {
+        sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
+        return;
+      }
+
+      if (req.method === 'GET' && step === 'list') {
+        const etag = urlObj.searchParams.get('etag') || '';
+        const listing = await getArchiveListingCached(bucket, key, etag);
+        sendJson(res, 200, { ok: true, bucket, key, ...listing });
+        return;
+      }
+
+      if (req.method === 'GET' && step === 'extract') {
+        const entry = urlObj.searchParams.get('entry') || '';
+        if (!entry) {
+          sendJson(res, 400, { error: 'Parâmetro entry obrigatório.' });
+          return;
+        }
+        const format = detectArchiveFormat(key);
+        if (format === 'zip') {
+          await extractZipSingleEntry(res, bucket, key, entry);
+          return;
+        }
+        if (format) {
+          await extractTarSingleEntry(res, bucket, key, format, entry);
+          return;
+        }
+        sendJson(res, 400, { error: 'Formato de arquivo não suportado para extração.' });
+        return;
+      }
     }
 
     // Multipart chunked endpoints (para arquivos > 20 MB atrás do Cloudflare Tunnel)
@@ -1084,6 +2355,26 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      // GET /api/buckets/:bucket/zip?prefix=
+      if (req.method === 'GET' && action === 'zip') {
+        const prefix = (urlObj.searchParams.get('prefix') || '').replace(/^\/+/, '');
+        const objs = await listObjectsInBucket(bucket, prefix);
+        const real = objs.filter((o) => !o.isFolderMarker);
+        if (real.length === 0) {
+          sendJson(res, 404, { error: 'Nenhum arquivo encontrado nesta pasta para compactar.' });
+          return;
+        }
+        const zipLabel = prefix ? prefix.replace(/\/+$/, '').split('/').pop() : bucket;
+        const zipItems = real.map((o) => ({
+          bucket,
+          key: o.key,
+          lastModified: o.lastModified,
+          archivePath: prefix && o.key.startsWith(prefix) ? o.key.slice(prefix.length) : o.key,
+        }));
+        await streamObjectsAsZip(res, `${zipLabel}.zip`, zipItems);
+        return;
+      }
+
       // GET /api/buckets/:bucket/object?key=&download=
       if (req.method === 'GET' && action === 'object') {
         const key = urlObj.searchParams.get('key') || '';
@@ -1091,37 +2382,7 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
           return;
         }
-        const download = urlObj.searchParams.get('download') === '1';
-        const forwardHeaders = {};
-        if (req.headers.range) forwardHeaders.range = req.headers.range;
-
-        const upstream = await s3Request({
-          method: 'GET',
-          bucket,
-          key,
-          headers: forwardHeaders,
-          rawStream: true,
-        });
-
-        const outHeaders = {
-          'Content-Type':
-            upstream.headers['content-type'] && upstream.headers['content-type'] !== 'application/octet-stream'
-              ? upstream.headers['content-type']
-              : guessMimeType(key),
-          'Accept-Ranges': upstream.headers['accept-ranges'] || 'bytes',
-        };
-        if (upstream.headers['content-length']) outHeaders['Content-Length'] = upstream.headers['content-length'];
-        if (upstream.headers['content-range']) outHeaders['Content-Range'] = upstream.headers['content-range'];
-        if (upstream.headers['etag']) outHeaders['ETag'] = upstream.headers['etag'];
-        if (download) {
-          const filename = path.posix.basename(key).replace(/["\\]/g, '_');
-          outHeaders['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`;
-        } else {
-          outHeaders['Content-Disposition'] = 'inline';
-        }
-
-        res.writeHead(upstream.status, outHeaders);
-        upstream.stream.pipe(res);
+        await streamS3ObjectHttp(req, res, bucket, key, urlObj.searchParams.get('download') === '1');
         return;
       }
 
@@ -1261,14 +2522,13 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         const prefix = key.endsWith('/') ? key : `${key}/`;
-        const all = await listAllObjectsInBucket(bucket);
-        const targets = all.filter((o) => o.key.startsWith(prefix));
-        for (const t of targets) {
+        const all = await listObjectsInBucket(bucket, prefix);
+        for (const t of all) {
           const delRes = await s3Request({ method: 'DELETE', bucket, key: t.key });
           if (delRes.status >= 400) throw parseS3Error(delRes);
         }
         overviewCache.ts = 0;
-        sendJson(res, 200, { ok: true, deleted: targets.length });
+        sendJson(res, 200, { ok: true, deleted: all.length });
         return;
       }
     }
@@ -1285,8 +2545,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(config.port, config.host, () => {
-  console.log(`\n  ${config.appName} pronto em: http://${config.host}:${config.port}`);
+  console.log(`\n  ${config.appName} v2.0 pronto em: http://${config.host}:${config.port}`);
   console.log(`  Endpoint S3 interno:     ${config.endpoint} (região: ${config.region})`);
   console.log(`  Endpoint S3 público:     ${config.publicEndpoint}`);
+  console.log(`  Diretório de estado:     ${config.dataDir}`);
   console.log(`  Credenciais:             ${config.accessKeyId ? config.accessKeyId.slice(0, 10) + '...' : 'NÃO CONFIGURADAS'}\n`);
 });

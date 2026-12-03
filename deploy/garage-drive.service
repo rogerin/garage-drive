@@ -17,6 +17,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+StateDirectory=garage-drive
 ReadWritePaths=/var/cache/garage-drive-thumbs
 ReadOnlyPaths=/opt/garage-drive /etc/garage-drive
 

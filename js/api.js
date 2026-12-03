@@ -1,6 +1,6 @@
 /**
  * Cliente API do Garage Drive (/api/*)
- * Inclui upload multipart em blocos de 20 MB no navegador para compatibilidade com Cloudflare Tunnel (limite 100 MB/req)
+ * Inclui upload multipart em blocos de 20 MB, operações em lote, links curtos (/s/) e inspetor de backups
  */
 
 const CHUNK_SIZE = 20 * 1024 * 1024; // 20 MB por parte
@@ -47,6 +47,78 @@ export function deleteObject(bucket, key, recursive = false) {
   return requestJson(`/api/buckets/${encodeURIComponent(bucket)}/object?${qs}`, {
     method: 'DELETE',
   });
+}
+
+export function bulkDeleteObjects(items) {
+  return requestJson('/api/bulk/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items }),
+  });
+}
+
+export function bulkMoveObjects(items, targetBucket, targetPrefix) {
+  return requestJson('/api/bulk/move', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items, targetBucket, targetPrefix }),
+  });
+}
+
+export function bulkPresignObjects(items, expires = 86400) {
+  return requestJson('/api/bulk/presign', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items, expires }),
+  });
+}
+
+export function triggerStreamingZipDownload(payload) {
+  const form = document.createElement('form');
+  form.method = 'POST';
+  form.action = '/api/zip';
+  form.style.display = 'none';
+  const input = document.createElement('input');
+  input.type = 'hidden';
+  input.name = 'payload';
+  input.value = JSON.stringify(payload);
+  form.appendChild(input);
+  document.body.appendChild(form);
+  form.submit();
+  setTimeout(() => form.remove(), 2000);
+}
+
+export function getFolderZipUrl(bucket, prefix = '') {
+  const qs = new URLSearchParams({ prefix });
+  return `/api/buckets/${encodeURIComponent(bucket)}/zip?${qs}`;
+}
+
+export function fetchShares() {
+  return requestJson('/api/shares');
+}
+
+export function createShare(body) {
+  return requestJson('/api/shares', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+export function revokeShare(code) {
+  return requestJson(`/api/shares/${encodeURIComponent(code)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function fetchArchiveListing(bucket, key, etag = '') {
+  const qs = new URLSearchParams({ key, etag: etag || '' });
+  return requestJson(`/api/buckets/${encodeURIComponent(bucket)}/archive/list?${qs}`);
+}
+
+export function getArchiveExtractUrl(bucket, key, entry) {
+  const qs = new URLSearchParams({ key, entry });
+  return `/api/buckets/${encodeURIComponent(bucket)}/archive/extract?${qs}`;
 }
 
 export function presignObject(bucket, key, expires = 86400, download = false) {
@@ -113,7 +185,6 @@ function xhrSend(method, url, body, headers, onProgress) {
 export async function uploadFileWithProgress(bucket, key, file, onProgress) {
   const encBucket = encodeURIComponent(bucket);
 
-  // Arquivos pequenos (<= 20 MB): upload único direto + SHA-256 calculado no servidor
   if (file.size <= CHUNK_SIZE) {
     const qs = new URLSearchParams({ key });
     return xhrSend(
@@ -127,7 +198,6 @@ export async function uploadFileWithProgress(bucket, key, file, onProgress) {
     );
   }
 
-  // Arquivos grandes (> 20 MB): Multipart em blocos de 20 MB (passa liso pelo Cloudflare Tunnel!)
   const init = await requestJson(`/api/buckets/${encBucket}/multipart/init`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

@@ -1,29 +1,47 @@
 /**
- * Garage Drive — Controlador principal (estado, busca, projetos, drag & drop, uploads multipart)
+ * Garage Drive v2.0 — Controlador principal
+ * - Seleção em lote (Shift+Clique, Cmd+A) + Streaming ZIP + Mover/Excluir/Links em massa
+ * - Links curtos (/s/:code) para arquivos, pastas, coleções e recebimento (Drop Request)
+ * - Bandeja de upload em 2º plano + Drag & Drop recursivo de pastas + Cmd+V (print/arquivo -> link curto)
+ * - Deep links na URL (#bucket=...&prefix=..., #project=...) + Setas no preview + Cmd+K Command Palette
+ * - Inspetor de backups (.zip / .tar.zst / .tar.gz) com extração avulsa sem baixar o arquivo inteiro
  */
 
 import {
+  bulkDeleteObjects,
+  bulkMoveObjects,
+  bulkPresignObjects,
   createBucket,
   createFolder,
+  createShare,
   deleteObject,
+  fetchArchiveListing,
   fetchOverview,
+  fetchShares,
   fetchTextPreview,
+  getFolderZipUrl,
   moveObject,
   presignObject,
+  revokeShare,
+  triggerStreamingZipDownload,
   uploadFileWithProgress,
 } from './api.js';
-import { escapeHtml, formatBytes, formatNumber, getExtension } from './format.js';
+import { CATEGORY_LABELS, categoryIconSvg, escapeHtml, folderIconSvg, formatBytes, formatNumber, getExtension } from './format.js';
 import {
+  makeFileId,
+  renderArchiveInspector,
   renderExplorerHeader,
   renderFilesCollection,
   renderFoldersSection,
   renderOverview,
   renderPreviewDrawer,
+  renderSharesView,
   renderSidebar,
 } from './ui.js';
 
 const STORAGE_FAV_KEY = 'garage-drive:favorites';
 const STORAGE_VIEW_KEY = 'garage-drive:view-mode';
+const UPLOAD_CONCURRENCY = 2;
 
 function loadFavorites() {
   try {
@@ -43,6 +61,7 @@ function saveFavorites(set) {
 
 const state = {
   overview: null,
+  shares: [],
   nav: {
     mode: 'overview',
     projectId: null,
@@ -56,9 +75,25 @@ const state = {
   viewMode: localStorage.getItem(STORAGE_VIEW_KEY) || 'grid',
   favorites: loadFavorites(),
   selectedFile: null,
-  uploadQueue: [],
-  pendingDelete: null,
+  currentVisibleFiles: [],
+  selectedKeys: new Set(),
+  lastCheckedIdx: null,
+  archiveInspector: {
+    fileId: null,
+    loading: false,
+    error: null,
+    data: null,
+    filter: '',
+  },
+  trayItems: [],
+  trayMinimized: false,
+  activeUploadWorkers: 0,
+  pendingDelete: null, // { mode: 'single'|'bulk', bucket?, key?, items? }
   pendingMove: null,
+  shareDraft: null,
+  paletteItems: [],
+  paletteActiveIdx: 0,
+  suppressHashSync: false,
 };
 
 const el = {
@@ -72,6 +107,7 @@ const el = {
   sidebarBuckets: document.getElementById('sidebar-buckets'),
   navCountRecent: document.getElementById('nav-count-recent'),
   navCountFavorites: document.getElementById('nav-count-favorites'),
+  navCountShares: document.getElementById('nav-count-shares'),
   navProjectsCount: document.getElementById('nav-projects-count'),
   storagePercent: document.getElementById('storage-percent'),
   storageBarFill: document.getElementById('storage-bar-fill'),
@@ -82,6 +118,8 @@ const el = {
   connectionLabel: document.getElementById('connection-label'),
   globalSearch: document.getElementById('global-search'),
   btnClearSearch: document.getElementById('btn-clear-search'),
+  btnOpenPalette: document.getElementById('btn-open-palette'),
+  btnNewDropLink: document.getElementById('btn-new-drop-link'),
   btnRefresh: document.getElementById('btn-refresh'),
   btnToggleSidebar: document.getElementById('btn-toggle-sidebar'),
   typeFilters: document.getElementById('type-filters'),
@@ -91,11 +129,31 @@ const el = {
   workspace: document.getElementById('workspace'),
   previewDrawer: document.getElementById('preview-drawer'),
   previewBadge: document.getElementById('preview-badge'),
+  previewCounter: document.getElementById('preview-counter'),
   previewFilename: document.getElementById('preview-filename'),
   previewStage: document.getElementById('preview-stage'),
   previewActions: document.getElementById('preview-actions'),
+  previewInspector: document.getElementById('preview-inspector'),
   previewMeta: document.getElementById('preview-meta'),
+  btnPrevFile: document.getElementById('btn-prev-file'),
+  btnNextFile: document.getElementById('btn-next-file'),
   btnClosePreview: document.getElementById('btn-close-preview'),
+  bulkBar: document.getElementById('bulk-action-bar'),
+  bulkCountBadge: document.getElementById('bulk-count-badge'),
+  bulkSummaryText: document.getElementById('bulk-summary-text'),
+  btnBulkSelectAll: document.getElementById('btn-bulk-select-all'),
+  btnBulkZip: document.getElementById('btn-bulk-zip'),
+  btnBulkShare: document.getElementById('btn-bulk-share'),
+  btnBulkLinks: document.getElementById('btn-bulk-links'),
+  btnBulkMove: document.getElementById('btn-bulk-move'),
+  btnBulkDelete: document.getElementById('btn-bulk-delete'),
+  btnBulkClear: document.getElementById('btn-bulk-clear'),
+  uploadTray: document.getElementById('upload-tray'),
+  uploadTrayTitle: document.getElementById('upload-tray-title'),
+  uploadTrayOverallFill: document.getElementById('upload-tray-overall-fill'),
+  uploadTrayBody: document.getElementById('upload-tray-body'),
+  btnTrayToggle: document.getElementById('btn-tray-toggle'),
+  btnTrayClose: document.getElementById('btn-tray-close'),
   modalUpload: document.getElementById('modal-upload'),
   uploadBucket: document.getElementById('upload-bucket'),
   uploadPrefix: document.getElementById('upload-prefix'),
@@ -105,11 +163,29 @@ const el = {
   inputFolder: document.getElementById('input-folder'),
   btnPickFiles: document.getElementById('btn-pick-files'),
   btnPickFolder: document.getElementById('btn-pick-folder'),
-  uploadQueueWrap: document.getElementById('upload-queue-wrap'),
-  uploadQueueSummary: document.getElementById('upload-queue-summary'),
-  uploadQueueList: document.getElementById('upload-queue-list'),
-  btnClearQueue: document.getElementById('btn-clear-queue'),
-  btnStartUpload: document.getElementById('btn-start-upload'),
+  modalShare: document.getElementById('modal-share'),
+  modalShareKicker: document.getElementById('modal-share-kicker'),
+  modalShareTitle: document.getElementById('modal-share-title'),
+  formShare: document.getElementById('form-share'),
+  shareTargetSummary: document.getElementById('share-target-summary'),
+  shareDropFields: document.getElementById('share-drop-fields'),
+  shareDropBucket: document.getElementById('share-drop-bucket'),
+  shareDropPrefix: document.getElementById('share-drop-prefix'),
+  shareTitleInput: document.getElementById('share-title-input'),
+  shareExpiresSelect: document.getElementById('share-expires-select'),
+  shareNoteInput: document.getElementById('share-note-input'),
+  shareAllowUploadRow: document.getElementById('share-allow-upload-row'),
+  shareAllowUpload: document.getElementById('share-allow-upload'),
+  shareResultBox: document.getElementById('share-result-box'),
+  shareResultUrl: document.getElementById('share-result-url'),
+  btnCopyCreatedShare: document.getElementById('btn-copy-created-share'),
+  btnOpenCreatedShare: document.getElementById('btn-open-created-share'),
+  btnSubmitShare: document.getElementById('btn-submit-share'),
+  modalBulkMove: document.getElementById('modal-bulk-move'),
+  formBulkMove: document.getElementById('form-bulk-move'),
+  bulkMoveHint: document.getElementById('bulk-move-hint'),
+  bulkMoveBucket: document.getElementById('bulk-move-bucket'),
+  bulkMovePrefix: document.getElementById('bulk-move-prefix'),
   modalFolder: document.getElementById('modal-folder'),
   formFolder: document.getElementById('form-folder'),
   folderContextHint: document.getElementById('folder-context-hint'),
@@ -125,6 +201,9 @@ const el = {
   deleteMessage: document.getElementById('delete-message'),
   deleteTargetBox: document.getElementById('delete-target-box'),
   btnConfirmDelete: document.getElementById('btn-confirm-delete'),
+  modalPalette: document.getElementById('modal-palette'),
+  paletteInput: document.getElementById('palette-input'),
+  paletteResults: document.getElementById('palette-results'),
   toastContainer: document.getElementById('toast-container'),
 };
 
@@ -133,7 +212,7 @@ function toast(message, type = 'info') {
   node.className = `toast ${type}`;
   node.textContent = message;
   el.toastContainer.appendChild(node);
-  setTimeout(() => node.remove(), 4200);
+  setTimeout(() => node.remove(), 4500);
 }
 
 async function copyText(text, label = 'Texto') {
@@ -141,7 +220,7 @@ async function copyText(text, label = 'Texto') {
     await navigator.clipboard.writeText(text);
     toast(`${label} copiado para a área de transferência.`, 'success');
   } catch {
-    toast(`Não foi possível copiar automaticamente: ${text}`, 'error');
+    toast(`Copie manualmente: ${text}`, 'info');
   }
 }
 
@@ -150,10 +229,91 @@ function setConnectionState(kind, label) {
   el.connectionLabel.textContent = label;
 }
 
+// ---------------------------------------------------------------------------
+// 1. Deep Links na URL (sincronização bidirecional via hash)
+// ---------------------------------------------------------------------------
+function buildHashFromState() {
+  const p = new URLSearchParams();
+  const { nav } = state;
+  if (nav.mode === 'bucket' && nav.bucket) {
+    p.set('bucket', nav.bucket);
+    if (nav.prefix) p.set('prefix', nav.prefix);
+  } else if (nav.mode === 'project' && nav.projectId) {
+    p.set('project', nav.projectId);
+    if (nav.projectBucketFilter && nav.projectBucketFilter !== 'all') p.set('b', nav.projectBucketFilter);
+  } else if (nav.mode && nav.mode !== 'overview') {
+    p.set('view', nav.mode);
+  }
+  if (state.typeFilter !== 'all') p.set('type', state.typeFilter);
+  if (state.search.trim()) p.set('q', state.search.trim());
+  const str = p.toString();
+  return str ? `#${str}` : '';
+}
+
+function syncUrlHash(push = false) {
+  if (state.suppressHashSync) return;
+  const targetHash = buildHashFromState();
+  const currentHash = window.location.hash || '';
+  if (targetHash === currentHash) return;
+  const newUrl = `${window.location.pathname}${window.location.search}${targetHash}`;
+  if (push) {
+    window.history.pushState(null, '', newUrl);
+  } else {
+    window.history.replaceState(null, '', newUrl);
+  }
+}
+
+function applyStateFromHash() {
+  const raw = (window.location.hash || '').replace(/^#/, '');
+  const p = new URLSearchParams(raw);
+  state.suppressHashSync = true;
+  try {
+    if (p.has('bucket')) {
+      state.nav.mode = 'bucket';
+      state.nav.bucket = p.get('bucket') || null;
+      state.nav.prefix = p.get('prefix') || '';
+      state.nav.projectId = null;
+    } else if (p.has('project')) {
+      state.nav.mode = 'project';
+      state.nav.projectId = p.get('project') || null;
+      state.nav.projectBucketFilter = p.get('b') || 'all';
+      state.nav.bucket = null;
+      state.nav.prefix = '';
+    } else if (p.has('view')) {
+      state.nav.mode = p.get('view') || 'overview';
+      state.nav.bucket = null;
+      state.nav.prefix = '';
+      state.nav.projectId = null;
+    } else {
+      state.nav.mode = 'overview';
+      state.nav.bucket = null;
+      state.nav.prefix = '';
+      state.nav.projectId = null;
+    }
+
+    state.typeFilter = p.get('type') || 'all';
+    state.search = p.get('q') || '';
+    el.globalSearch.value = state.search;
+    el.btnClearSearch.classList.toggle('hidden', state.search.length === 0);
+    el.typeFilters.querySelectorAll('.filter-pill').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.type === state.typeFilter);
+    });
+  } finally {
+    state.suppressHashSync = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Carregamento & Estado Principal
+// ---------------------------------------------------------------------------
 async function loadOverview(forceRefresh = false) {
   setConnectionState('info', forceRefresh ? 'Sincronizando…' : 'Conectando…');
   try {
     state.overview = await fetchOverview(forceRefresh);
+    if (state.nav.mode === 'shares') {
+      const sh = await fetchShares().catch(() => ({ shares: [] }));
+      state.shares = sh.shares || [];
+    }
     setConnectionState('success', 'Online • Garage S3');
     populateBucketSelects();
     renderAll();
@@ -170,6 +330,24 @@ async function loadOverview(forceRefresh = false) {
   }
 }
 
+async function openSharesTab() {
+  state.nav.mode = 'shares';
+  state.nav.bucket = null;
+  state.nav.prefix = '';
+  state.nav.projectId = null;
+  syncUrlHash(true);
+  try {
+    const res = await fetchShares();
+    state.shares = res.shares || [];
+    if (state.overview) {
+      state.overview.sharesCount = state.shares.filter((s) => !s.expired).length;
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+  renderAll();
+}
+
 function populateBucketSelects() {
   if (!state.overview) return;
   const opts = state.overview.buckets
@@ -177,6 +355,8 @@ function populateBucketSelects() {
     .join('');
   el.uploadBucket.innerHTML = opts;
   el.moveTargetBucket.innerHTML = opts;
+  el.bulkMoveBucket.innerHTML = opts;
+  el.shareDropBucket.innerHTML = opts;
 
   const suggestions = new Set();
   for (const obj of state.overview.objects) {
@@ -186,7 +366,7 @@ function populateBucketSelects() {
   }
   el.prefixSuggestions.innerHTML = Array.from(suggestions)
     .sort()
-    .slice(0, 80)
+    .slice(0, 120)
     .map((s) => `<option value="${escapeHtml(s)}"></option>`)
     .join('');
 }
@@ -279,15 +459,58 @@ function getDefaultUploadTarget() {
       return { bucket: preferredBucket, prefix };
     }
   }
-  return {
-    bucket: state.overview?.buckets[0]?.name || '',
-    prefix: '',
-  };
+  const preferred =
+    state.overview?.buckets.find((b) => b.name === 'mac-backups')?.name ||
+    state.overview?.buckets[0]?.name ||
+    '';
+  return { bucket: preferred, prefix: '' };
 }
 
+// ---------------------------------------------------------------------------
+// 3. Seleção Múltipla & Barra de Ações em Lote
+// ---------------------------------------------------------------------------
+function getSelectedObjects() {
+  if (!state.overview || state.selectedKeys.size === 0) return [];
+  return state.overview.objects.filter((o) => state.selectedKeys.has(makeFileId(o.bucket, o.key)));
+}
+
+function renderBulkBar() {
+  const selected = getSelectedObjects();
+  if (selected.length === 0) {
+    el.bulkBar.classList.add('hidden');
+    return;
+  }
+  const totalBytes = selected.reduce((a, b) => a + (b.size || 0), 0);
+  el.bulkCountBadge.textContent = formatNumber(selected.length);
+  el.bulkSummaryText.textContent = `selecionado(s) • ${formatBytes(totalBytes)}`;
+  el.bulkBar.classList.remove('hidden');
+}
+
+function clearMultiSelection() {
+  if (state.selectedKeys.size === 0) return;
+  state.selectedKeys.clear();
+  state.lastCheckedIdx = null;
+  renderAll();
+}
+
+function selectAllVisible() {
+  if (!state.currentVisibleFiles.length) return;
+  const allAlready = state.currentVisibleFiles.every((f) => state.selectedKeys.has(makeFileId(f.bucket, f.key)));
+  if (allAlready) {
+    for (const f of state.currentVisibleFiles) state.selectedKeys.delete(makeFileId(f.bucket, f.key));
+  } else {
+    for (const f of state.currentVisibleFiles) state.selectedKeys.add(makeFileId(f.bucket, f.key));
+  }
+  renderAll();
+}
+
+// ---------------------------------------------------------------------------
+// 4. Renderização Principal
+// ---------------------------------------------------------------------------
 function renderAll() {
   if (!state.overview) return;
   renderSidebar(state, el);
+  renderBulkBar();
 
   el.btnViewGrid.classList.toggle('active', state.viewMode === 'grid');
   el.btnViewList.classList.toggle('active', state.viewMode === 'list');
@@ -295,13 +518,29 @@ function renderAll() {
   const q = state.search.trim();
   const hasGlobalFilter = q.length > 0 || state.typeFilter !== 'all';
 
+  if (state.nav.mode === 'shares') {
+    state.currentVisibleFiles = [];
+    el.workspace.innerHTML = `
+      ${renderExplorerHeader({
+        title: 'Links Compartilhados (/s/)',
+        subtitle: 'Gerencie páginas públicas de entrega e links de recebimento de arquivos sem expor sua senha do Drive.',
+        breadcrumbsHtml: `<button class="crumb-btn" data-nav="overview" type="button">Meu Drive</button><span class="crumb-sep">›</span><span class="crumb-btn current">Links Compartilhados</span>`,
+        actionsHtml: `<button class="btn-primary-navy" id="btn-hero-drop-link" type="button">+ Novo Link de Recebimento</button>`,
+      })}
+      ${renderSharesView(state.shares)}
+    `;
+    return;
+  }
+
   if (state.nav.mode === 'overview' && !hasGlobalFilter) {
+    state.currentVisibleFiles = state.overview.objects.slice(0, 12);
     el.workspace.innerHTML = renderOverview(state);
     return;
   }
 
   if (state.nav.mode === 'overview' && hasGlobalFilter) {
     const filtered = applyFiltersAndSort(state.overview.objects);
+    state.currentVisibleFiles = filtered;
     el.workspace.innerHTML = `
       ${renderExplorerHeader({
         title: q ? `Resultados para “${q}”` : 'Arquivos filtrados em todos os buckets',
@@ -316,6 +555,7 @@ function renderAll() {
 
   if (state.nav.mode === 'recent') {
     const filtered = applyFiltersAndSort(state.overview.objects).slice(0, 120);
+    state.currentVisibleFiles = filtered;
     el.workspace.innerHTML = `
       ${renderExplorerHeader({
         title: 'Arquivos Recentes',
@@ -329,8 +569,9 @@ function renderAll() {
   }
 
   if (state.nav.mode === 'favorites') {
-    const favObjects = state.overview.objects.filter((o) => state.favorites.has(`${o.bucket}::${o.key}`));
+    const favObjects = state.overview.objects.filter((o) => state.favorites.has(makeFileId(o.bucket, o.key)));
     const filtered = applyFiltersAndSort(favObjects);
+    state.currentVisibleFiles = filtered;
     el.workspace.innerHTML = `
       ${renderExplorerHeader({
         title: 'Favoritos',
@@ -356,6 +597,7 @@ function renderAll() {
       projFiles = projFiles.filter((o) => o.bucket === state.nav.projectBucketFilter);
     }
     const filtered = applyFiltersAndSort(projFiles);
+    state.currentVisibleFiles = filtered;
 
     const bucketFilterPills =
       project.buckets.length > 1
@@ -378,7 +620,11 @@ function renderAll() {
         title: project.name,
         subtitle: `${project.description} • ${formatNumber(filtered.length)} arquivos (${formatBytes(filtered.reduce((a, b) => a + b.size, 0))})`,
         breadcrumbsHtml: `<button class="crumb-btn" data-nav="overview" type="button">Meu Drive</button><span class="crumb-sep">›</span><span class="crumb-btn">Projetos</span><span class="crumb-sep">›</span><span class="crumb-btn current">${escapeHtml(project.name)}</span>`,
-        actionsHtml: `<button class="btn-primary-navy" id="btn-hero-upload" type="button">+ Enviar para este projeto</button>`,
+        actionsHtml: `
+          <button class="btn-secondary" id="btn-zip-current-project" type="button">Baixar .zip</button>
+          <button class="btn-secondary" id="btn-share-current-project" type="button">Compartilhar (/s/)</button>
+          <button class="btn-primary-navy" id="btn-hero-upload" type="button">+ Enviar aqui</button>
+        `,
         subfiltersHtml: bucketFilterPills,
       })}
       ${renderFilesCollection(filtered, state)}
@@ -411,8 +657,19 @@ function renderAll() {
     }
 
     const s3PrefixUri = `s3://${bucketName}/${prefix}`;
+    const folderLabel = prefix ? prefix.split('/').filter(Boolean).pop() : bucketName;
     const actionsHtml = `
-      <button class="btn-secondary" data-copy-text="${escapeHtml(s3PrefixUri)}" data-copy-label="URI S3 da pasta" type="button">Copiar URI S3</button>
+      <a class="btn-secondary" href="${escapeHtml(getFolderZipUrl(bucketName, prefix))}" style="text-decoration:none">Baixar .zip</a>
+      <button
+        class="btn-secondary"
+        data-share-folder-bucket="${escapeHtml(bucketName)}"
+        data-share-folder-prefix="${escapeHtml(prefix)}"
+        data-share-folder-name="${escapeHtml(folderLabel)}"
+        type="button"
+      >
+        Compartilhar (/s/)
+      </button>
+      <button class="btn-secondary" data-copy-text="${escapeHtml(s3PrefixUri)}" data-copy-label="URI S3 da pasta" type="button">URI S3</button>
       <button class="btn-secondary" id="btn-open-new-folder" type="button">+ Nova Pasta</button>
       <button class="btn-primary-navy" id="btn-hero-upload" type="button">+ Enviar Aqui</button>
     `;
@@ -420,9 +677,10 @@ function renderAll() {
     if (hasGlobalFilter) {
       const scoped = bucketObjects.filter((o) => o.key.startsWith(prefix));
       const filtered = applyFiltersAndSort(scoped);
+      state.currentVisibleFiles = filtered;
       el.workspace.innerHTML = `
         ${renderExplorerHeader({
-          title: bucketName,
+          title: folderLabel,
           subtitle: `${formatNumber(filtered.length)} arquivos encontrados em ${s3PrefixUri}`,
           breadcrumbsHtml: crumbs.join(''),
           actionsHtml,
@@ -434,6 +692,7 @@ function renderAll() {
 
     const { folders, directFiles } = splitIntoVirtualFolders(bucketName, prefix, bucketObjects);
     const sortedDirect = applyFiltersAndSort(directFiles);
+    state.currentVisibleFiles = sortedDirect;
 
     const subtitleParts = [
       `${formatNumber(folders.length)} pastas`,
@@ -443,7 +702,7 @@ function renderAll() {
 
     el.workspace.innerHTML = `
       ${renderExplorerHeader({
-        title: prefix ? prefix.split('/').filter(Boolean).pop() : bucketName,
+        title: folderLabel,
         subtitle: subtitleParts.join(' • '),
         breadcrumbsHtml: crumbs.join(''),
         actionsHtml,
@@ -454,29 +713,74 @@ function renderAll() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 5. Preview Drawer, Navegação por Setas e Inspetor de Backups
+// ---------------------------------------------------------------------------
+function getPreviewNavInfo(file) {
+  if (!file || !state.currentVisibleFiles.length) return null;
+  const idx = state.currentVisibleFiles.findIndex((f) => f.bucket === file.bucket && f.key === file.key);
+  if (idx === -1) return null;
+  return { index: idx, total: state.currentVisibleFiles.length };
+}
+
 async function selectFile(bucket, key) {
   const file = state.overview?.objects.find((o) => o.bucket === bucket && o.key === key);
   if (!file) return;
   state.selectedFile = file;
   renderAll();
 
+  const navInfo = getPreviewNavInfo(file);
   const ext = getExtension(file.key);
   const isTextLike = file.category === 'code' || ['csv', 'tsv', 'txt', 'md', 'json'].includes(ext);
 
-  renderPreviewDrawer(file, el, null);
+  renderPreviewDrawer(file, el, null, navInfo);
+
+  // Inspetor de backups (.zip, .tar.zst, .tar.gz, .tar)
+  const id = makeFileId(file.bucket, file.key);
+  if (file.inspectableArchive) {
+    state.archiveInspector = { fileId: id, loading: true, error: null, data: null, filter: '' };
+    renderArchiveInspector(el.previewInspector, file, state.archiveInspector);
+    fetchArchiveListing(file.bucket, file.key, file.etag)
+      .then((listing) => {
+        if (!state.selectedFile || makeFileId(state.selectedFile.bucket, state.selectedFile.key) !== id) return;
+        state.archiveInspector = { fileId: id, loading: false, error: null, data: listing, filter: '' };
+        renderArchiveInspector(el.previewInspector, file, state.archiveInspector);
+      })
+      .catch((err) => {
+        if (!state.selectedFile || makeFileId(state.selectedFile.bucket, state.selectedFile.key) !== id) return;
+        state.archiveInspector = { fileId: id, loading: false, error: err.message, data: null, filter: '' };
+        renderArchiveInspector(el.previewInspector, file, state.archiveInspector);
+      });
+  } else {
+    renderArchiveInspector(el.previewInspector, null, state.archiveInspector);
+  }
 
   if (isTextLike) {
     try {
       const text = await fetchTextPreview(file.bucket, file.key);
       if (state.selectedFile && state.selectedFile.bucket === file.bucket && state.selectedFile.key === file.key) {
-        renderPreviewDrawer(file, el, text);
+        renderPreviewDrawer(file, el, text, getPreviewNavInfo(file));
       }
     } catch (err) {
-      renderPreviewDrawer(file, el, `Erro ao carregar prévia: ${err.message}`);
+      renderPreviewDrawer(file, el, `Erro ao carregar prévia: ${err.message}`, getPreviewNavInfo(file));
     }
   }
 }
 
+function stepPreviewFile(delta) {
+  if (!state.selectedFile || state.currentVisibleFiles.length <= 1) return;
+  const idx = state.currentVisibleFiles.findIndex(
+    (f) => f.bucket === state.selectedFile.bucket && f.key === state.selectedFile.key
+  );
+  if (idx === -1) return;
+  const nextIdx = (idx + delta + state.currentVisibleFiles.length) % state.currentVisibleFiles.length;
+  const next = state.currentVisibleFiles[nextIdx];
+  selectFile(next.bucket, next.key);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Bandeja de Upload em 2º Plano + Drag & Drop Recursivo + Cmd+V
+// ---------------------------------------------------------------------------
 function openModal(id) {
   document.getElementById(id)?.classList.remove('hidden');
 }
@@ -489,118 +793,391 @@ function openUploadModal(targetBucket = null, targetPrefix = null) {
   const defaults = getDefaultUploadTarget();
   el.uploadBucket.value = targetBucket || defaults.bucket;
   el.uploadPrefix.value = targetPrefix !== null ? targetPrefix : defaults.prefix;
-  renderUploadQueue();
   openModal('modal-upload');
 }
 
-function addFilesToQueue(fileList) {
-  for (const file of Array.from(fileList)) {
-    if (!file || !file.name) continue;
-    const relPath = file.webkitRelativePath ? file.webkitRelativePath.replace(/^\/+/, '') : file.name;
-    state.uploadQueue.push({
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      file,
-      relPath,
-      status: 'pending',
-      progress: 0,
-      sha256: null,
-      info: null,
-      error: null,
-    });
-  }
-  renderUploadQueue();
-}
-
-function renderUploadQueue() {
-  const q = state.uploadQueue;
-  if (q.length === 0) {
-    el.uploadQueueWrap.classList.add('hidden');
-    el.btnStartUpload.disabled = true;
+function renderUploadTray() {
+  const items = state.trayItems;
+  if (items.length === 0) {
+    el.uploadTray.classList.add('hidden');
     return;
   }
 
-  el.uploadQueueWrap.classList.remove('hidden');
-  const totalBytes = q.reduce((s, item) => s + (item.file.size || 0), 0);
-  const pendingCount = q.filter((i) => i.status === 'pending' || i.status === 'error').length;
-  el.uploadQueueSummary.textContent = `${formatNumber(q.length)} arquivo(s) • ${formatBytes(totalBytes)}`;
-  el.btnStartUpload.disabled = pendingCount === 0;
+  el.uploadTray.classList.remove('hidden');
+  el.uploadTrayBody.classList.toggle('hidden', state.trayMinimized);
+  el.btnTrayToggle.textContent = state.trayMinimized ? '□' : '—';
 
-  el.uploadQueueList.innerHTML = q
+  const doneCount = items.filter((i) => i.status === 'done').length;
+  const errCount = items.filter((i) => i.status === 'error').length;
+  const activeCount = items.filter((i) => i.status === 'pending' || i.status === 'uploading').length;
+
+  const totalBytes = items.reduce((a, b) => a + (b.file.size || 1), 0);
+  const sentBytes = items.reduce((a, b) => a + ((b.file.size || 1) * (b.progress || 0)) / 100, 0);
+  const overallPct = Math.min(100, Math.round((sentBytes / (totalBytes || 1)) * 100));
+  el.uploadTrayOverallFill.style.width = `${overallPct}%`;
+
+  if (activeCount > 0) {
+    el.uploadTrayTitle.textContent = `Enviando ${doneCount + 1} de ${items.length} (${overallPct}%)`;
+  } else if (errCount > 0) {
+    el.uploadTrayTitle.textContent = `Concluído com ${errCount} erro(s)`;
+  } else {
+    el.uploadTrayTitle.textContent = `${doneCount} arquivo(s) enviado(s)`;
+  }
+
+  el.uploadTrayBody.innerHTML = items
+    .slice()
+    .reverse()
     .map((item) => {
-      let badge = '<span class="status-pill status-info"><span class="status-dot"></span>Na fila</span>';
-      if (item.status === 'uploading') {
-        badge = `<span class="status-pill status-attention"><span class="status-dot"></span>Enviando ${item.progress}%</span>`;
-      } else if (item.status === 'done') {
-        badge = '<span class="status-pill status-success"><span class="status-dot"></span>Concluído</span>';
+      let statusHtml = `<span class="tray-status">${item.progress}%</span>`;
+      if (item.status === 'done') {
+        statusHtml = `
+          <button
+            class="tray-share-btn"
+            data-share-file-bucket="${escapeHtml(item.bucket)}"
+            data-share-file-key="${escapeHtml(item.key)}"
+            data-share-file-name="${escapeHtml(item.file.name)}"
+            type="button"
+          >
+            Link /s/
+          </button>
+        `;
       } else if (item.status === 'error') {
-        badge = '<span class="status-pill status-error"><span class="status-dot"></span>Erro</span>';
+        statusHtml = `<span class="tray-status err" title="${escapeHtml(item.error || '')}">Erro</span>`;
       }
-
       return `
-        <div class="queue-item" data-queue-id="${escapeHtml(item.id)}">
-          <div class="queue-item-top">
-            <span class="queue-item-name" title="${escapeHtml(item.relPath)}">${escapeHtml(item.relPath)} (${formatBytes(item.file.size)})</span>
-            ${badge}
+        <div class="tray-item">
+          <div class="tray-item-row">
+            <span class="tray-item-name" title="s3://${escapeHtml(item.bucket)}/${escapeHtml(item.key)}">${escapeHtml(item.relPath)}</span>
+            ${statusHtml}
           </div>
           <div class="queue-bar-track">
             <div class="queue-bar-fill" style="width:${item.progress}%"></div>
           </div>
-          ${item.sha256 ? `<div class="queue-sha">SHA-256: ${escapeHtml(item.sha256)}</div>` : ''}
-          ${item.info ? `<div class="queue-sha">${escapeHtml(item.info)}</div>` : ''}
-          ${item.error ? `<div class="queue-sha" style="color:var(--state-error)">${escapeHtml(item.error)}</div>` : ''}
         </div>
       `;
     })
     .join('');
 }
 
-async function runUploadQueue() {
-  const bucket = el.uploadBucket.value;
-  let prefix = el.uploadPrefix.value.trim().replace(/^\/+/, '');
-  if (prefix && !prefix.endsWith('/')) prefix += '/';
+async function pumpUploadWorkers() {
+  while (state.activeUploadWorkers < UPLOAD_CONCURRENCY) {
+    const next = state.trayItems.find((i) => i.status === 'pending');
+    if (!next) break;
+    next.status = 'uploading';
+    next.progress = 1;
+    state.activeUploadWorkers += 1;
+    renderUploadTray();
 
-  el.btnStartUpload.disabled = true;
-  let uploadedOk = 0;
-
-  for (const item of state.uploadQueue) {
-    if (item.status === 'done') continue;
-    item.status = 'uploading';
-    item.progress = 1;
-    item.error = null;
-    renderUploadQueue();
-
-    const key = `${prefix}${item.relPath}`;
-    try {
-      const res = await uploadFileWithProgress(bucket, key, item.file, (pct) => {
-        item.progress = pct;
-        renderUploadQueue();
-      });
-      item.status = 'done';
-      item.progress = 100;
-      item.sha256 = res.sha256 || null;
-      item.info = res.multipart ? `Multipart concluído (${res.partsCount} partes)` : null;
-      uploadedOk += 1;
-    } catch (err) {
-      item.status = 'error';
-      item.error = err.message;
-    }
-    renderUploadQueue();
-  }
-
-  if (uploadedOk > 0) {
-    toast(`${uploadedOk} arquivo(s) enviado(s) para s3://${bucket}/${prefix}`, 'success');
-    await loadOverview(true);
+    (async () => {
+      try {
+        await uploadFileWithProgress(next.bucket, next.key, next.file, (pct) => {
+          next.progress = pct;
+          renderUploadTray();
+        });
+        next.status = 'done';
+        next.progress = 100;
+        if (next.autoCreateShare) {
+          const sh = await createShare({
+            kind: 'file',
+            bucket: next.bucket,
+            key: next.key,
+            title: next.file.name,
+            expiresIn: '7d',
+          });
+          await copyText(sh.shareUrl, 'Print enviado! Link curto (7 dias)');
+        }
+      } catch (err) {
+        next.status = 'error';
+        next.error = err.message;
+        toast(`Falha ao enviar ${next.relPath}: ${err.message}`, 'error');
+      } finally {
+        state.activeUploadWorkers -= 1;
+        renderUploadTray();
+        if (state.trayItems.every((i) => i.status === 'done' || i.status === 'error')) {
+          await loadOverview(true);
+        } else {
+          pumpUploadWorkers();
+        }
+      }
+    })();
   }
 }
 
-function bindEvents() {
-  el.btnToggleSidebar.addEventListener('click', () => {
-    el.sidebar.classList.toggle('open');
+function enqueueBackgroundUploads(fileEntries, targetBucket, rawPrefix = '', { autoShareSingle = false } = {}) {
+  if (!fileEntries || fileEntries.length === 0) return;
+  let prefix = String(rawPrefix || '').trim().replace(/^\/+/, '');
+  if (prefix && !prefix.endsWith('/')) prefix += '/';
+
+  fileEntries.forEach((entry, index) => {
+    const relPath = (entry.relPath || entry.file.webkitRelativePath || entry.file.name).replace(/^\/+/, '');
+    const key = `${prefix}${relPath}`;
+    state.trayItems.push({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      file: entry.file,
+      relPath,
+      bucket: targetBucket,
+      key,
+      status: 'pending',
+      progress: 0,
+      error: null,
+      autoCreateShare: Boolean(autoShareSingle && index === 0 && fileEntries.length === 1),
+    });
   });
+
+  state.trayMinimized = false;
+  closeModal('modal-upload');
+  renderUploadTray();
+  pumpUploadWorkers();
+}
+
+async function readDirectoryRecursive(dirEntry, basePath = '') {
+  const reader = dirEntry.createReader();
+  const collected = [];
+  while (true) {
+    const batch = await new Promise((resolve) => reader.readEntries(resolve, () => resolve([])));
+    if (!batch || batch.length === 0) break;
+    collected.push(...batch);
+  }
+  const results = [];
+  for (const entry of collected) {
+    const rel = basePath ? `${basePath}/${entry.name}` : entry.name;
+    if (entry.isFile) {
+      const file = await new Promise((resolve) => entry.file(resolve, () => resolve(null)));
+      if (file) results.push({ file, relPath: rel });
+    } else if (entry.isDirectory) {
+      const sub = await readDirectoryRecursive(entry, rel);
+      results.push(...sub);
+    }
+  }
+  return results;
+}
+
+async function extractDroppedFileEntries(dataTransfer) {
+  const items = Array.from(dataTransfer?.items || []);
+  const webkitEntries = items.map((it) => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null)).filter(Boolean);
+
+  if (webkitEntries.length > 0) {
+    const out = [];
+    for (const entry of webkitEntries) {
+      if (entry.isFile) {
+        const file = await new Promise((resolve) => entry.file(resolve, () => resolve(null)));
+        if (file) out.push({ file, relPath: entry.name });
+      } else if (entry.isDirectory) {
+        const sub = await readDirectoryRecursive(entry, entry.name);
+        out.push(...sub);
+      }
+    }
+    if (out.length > 0) return out;
+  }
+
+  return Array.from(dataTransfer?.files || []).map((file) => ({
+    file,
+    relPath: file.webkitRelativePath || file.name,
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Links Curtos (/s/:code) & Command Palette (Cmd+K)
+// ---------------------------------------------------------------------------
+function openShareModal(draft) {
+  state.shareDraft = draft;
+  el.shareResultBox.classList.add('hidden');
+  el.btnSubmitShare.classList.remove('hidden');
+  el.shareNoteInput.value = '';
+  el.shareExpiresSelect.value = '7d';
+  el.shareAllowUpload.checked = false;
+
+  const isDrop = draft.kind === 'drop';
+  const isFolder = draft.kind === 'folder';
+
+  el.modalShareKicker.textContent = isDrop ? 'LINK DE RECEBIMENTO (DROP REQUEST)' : 'ENTREGA & COMPARTILHAMENTO';
+  el.modalShareTitle.textContent = isDrop ? 'Receber arquivos de terceiros' : 'Criar Link Curto (/s/)';
+  el.shareDropFields.classList.toggle('hidden', !isDrop);
+  el.shareAllowUploadRow.classList.toggle('hidden', !isFolder);
+
+  if (isDrop) {
+    const target = getDefaultUploadTarget();
+    el.shareDropBucket.value = draft.bucket || target.bucket;
+    const stamp = new Date().toISOString().slice(0, 10);
+    el.shareDropPrefix.value = draft.prefix || `${target.prefix}recebidos-${stamp}/`;
+    el.shareTitleInput.value = draft.title || `Envio de Arquivos (${stamp})`;
+    el.shareTargetSummary.textContent = 'Qualquer pessoa com este link poderá enviar arquivos grandes direto para esta pasta, sem ver o restante do seu Drive.';
+  } else if (draft.kind === 'file') {
+    el.shareTitleInput.value = draft.title || draft.key.split('/').pop();
+    el.shareTargetSummary.textContent = `Arquivo: s3://${draft.bucket}/${draft.key}`;
+  } else if (draft.kind === 'folder') {
+    el.shareTitleInput.value = draft.title || draft.bucket;
+    el.shareTargetSummary.textContent = `Pasta completa: s3://${draft.bucket}/${draft.prefix || ''}`;
+  } else if (draft.kind === 'collection') {
+    el.shareTitleInput.value = draft.title || `${draft.items.length} arquivos selecionados`;
+    el.shareTargetSummary.textContent = `Coleção com ${formatNumber(draft.items.length)} arquivo(s) selecionado(s).`;
+  }
+
+  openModal('modal-share');
+  setTimeout(() => el.shareTitleInput.select(), 40);
+}
+
+function buildPaletteCandidates(query) {
+  if (!state.overview) return [];
+  const q = query.trim().toLowerCase();
+  const list = [];
+
+  const actions = [
+    { kind: 'action', title: 'Novo Upload de Arquivos ou Pasta', sub: 'Enviar em segundo plano', run: () => openUploadModal() },
+    { kind: 'action', title: 'Criar Link de Recebimento (Drop Request)', sub: 'Receber arquivos pesados de terceiros', run: () => openShareModal({ kind: 'drop' }) },
+    { kind: 'action', title: 'Gerenciar Links Compartilhados (/s/)', sub: 'Ver acessos e revogar links', run: () => openSharesTab() },
+    { kind: 'action', title: 'Ir para Meu Drive (Visão Geral)', sub: 'Painel inicial', run: () => navigateTo({ mode: 'overview' }) },
+    { kind: 'action', title: 'Ir para Favoritos', sub: 'Arquivos com estrela', run: () => navigateTo({ mode: 'favorites' }) },
+    { kind: 'action', title: 'Criar Novo Bucket S3', sub: 'Garage S3', run: () => openModal('modal-bucket') },
+    { kind: 'action', title: 'Sincronizar / Atualizar S3', sub: 'Recarregar inventário', run: () => loadOverview(true) },
+  ];
+
+  for (const a of actions) {
+    if (!q || a.title.toLowerCase().includes(q) || a.sub.toLowerCase().includes(q)) list.push(a);
+  }
+
+  for (const p of state.overview.projects) {
+    if (!q || p.name.toLowerCase().includes(q) || p.tag.toLowerCase().includes(q)) {
+      list.push({
+        kind: 'project',
+        title: p.name,
+        sub: `Projeto • ${formatNumber(p.objectCount)} arquivos (${formatBytes(p.totalBytes)})`,
+        color: p.color,
+        run: () => navigateTo({ mode: 'project', projectId: p.id }),
+      });
+    }
+  }
+
+  for (const b of state.overview.buckets) {
+    if (!q || b.name.toLowerCase().includes(q)) {
+      list.push({
+        kind: 'bucket',
+        title: b.name,
+        sub: `Bucket S3 • ${formatNumber(b.objectCount)} objetos (${formatBytes(b.totalBytes)})`,
+        run: () => navigateTo({ mode: 'bucket', bucket: b.name, prefix: '' }),
+      });
+    }
+  }
+
+  // Pastas descobertas
+  const seenFolders = new Set();
+  for (const obj of state.overview.objects) {
+    const parts = obj.key.split('/');
+    if (parts.length > 1) {
+      let acc = '';
+      for (let i = 0; i < Math.min(parts.length - 1, 3); i += 1) {
+        acc += `${parts[i]}/`;
+        const fk = `${obj.bucket}::${acc}`;
+        if (seenFolders.has(fk)) continue;
+        seenFolders.add(fk);
+        if (q && `${obj.bucket}/${acc}`.toLowerCase().includes(q)) {
+          list.push({
+            kind: 'folder',
+            title: acc.replace(/\/$/, ''),
+            sub: `Pasta em ${obj.bucket}`,
+            run: () => navigateTo({ mode: 'bucket', bucket: obj.bucket, prefix: acc }),
+          });
+        }
+      }
+    }
+  }
+
+  // Arquivos
+  let matchedFiles = 0;
+  for (const f of state.overview.objects) {
+    if (matchedFiles >= 20) break;
+    if (!q && matchedFiles >= 6) break;
+    if (!q || f.name.toLowerCase().includes(q) || f.key.toLowerCase().includes(q)) {
+      matchedFiles += 1;
+      list.push({
+        kind: 'file',
+        category: f.category,
+        title: f.name,
+        sub: `${f.bucket}/${f.key} • ${formatBytes(f.size)}`,
+        run: () => {
+          const prefix = f.key.includes('/') ? f.key.slice(0, f.key.lastIndexOf('/') + 1) : '';
+          navigateTo({ mode: 'bucket', bucket: f.bucket, prefix });
+          selectFile(f.bucket, f.key);
+        },
+      });
+    }
+  }
+
+  return list.slice(0, 35);
+}
+
+function renderPalette() {
+  const items = state.paletteItems;
+  if (items.length === 0) {
+    el.paletteResults.innerHTML = `<div style="padding:20px;text-align:center;color:var(--brand-slate)">Nenhum resultado encontrado.</div>`;
+    return;
+  }
+
+  el.paletteResults.innerHTML = items
+    .map((it, idx) => {
+      let icon = '⚡';
+      if (it.kind === 'project') icon = `<span class="nav-dot" style="background:${escapeHtml(it.color || '#00DEFE')}"></span>`;
+      else if (it.kind === 'bucket' || it.kind === 'folder') icon = `<span style="color:var(--brand-navy)">${folderIconSvg(16)}</span>`;
+      else if (it.kind === 'file') icon = `<span style="color:var(--brand-navy)">${categoryIconSvg(it.category || 'other', 16)}</span>`;
+
+      return `
+        <button class="palette-item${idx === state.paletteActiveIdx ? ' active' : ''}" data-palette-idx="${idx}" type="button">
+          <span class="palette-item-icon">${icon}</span>
+          <span class="palette-item-body">
+            <span class="palette-item-title">${escapeHtml(it.title)}</span>
+            <span class="palette-item-sub">${escapeHtml(it.sub)}</span>
+          </span>
+          <span class="palette-item-kind">${escapeHtml(CATEGORY_LABELS[it.category] || it.kind)}</span>
+        </button>
+      `;
+    })
+    .join('');
+
+  el.paletteResults.querySelector('.palette-item.active')?.scrollIntoView({ block: 'nearest' });
+}
+
+function openCommandPalette() {
+  el.paletteInput.value = '';
+  state.paletteActiveIdx = 0;
+  state.paletteItems = buildPaletteCandidates('');
+  renderPalette();
+  openModal('modal-palette');
+  setTimeout(() => el.paletteInput.focus(), 20);
+}
+
+function navigateTo({ mode, projectId = null, bucket = null, prefix = '' }) {
+  state.nav.mode = mode;
+  state.nav.projectId = projectId;
+  state.nav.projectBucketFilter = 'all';
+  state.nav.bucket = bucket;
+  state.nav.prefix = prefix;
+  state.lastCheckedIdx = null;
+  el.sidebar.classList.remove('open');
+  syncUrlHash(true);
+  renderAll();
+}
+
+// ---------------------------------------------------------------------------
+// 8. Eventos Globais
+// ---------------------------------------------------------------------------
+function bindEvents() {
+  window.addEventListener('hashchange', () => {
+    applyStateFromHash();
+    if (state.nav.mode === 'shares') {
+      openSharesTab();
+    } else {
+      renderAll();
+    }
+  });
+
+  el.btnToggleSidebar.addEventListener('click', () => el.sidebar.classList.toggle('open'));
+  el.btnOpenPalette.addEventListener('click', openCommandPalette);
+  el.btnNewDropLink.addEventListener('click', () => openShareModal({ kind: 'drop' }));
 
   el.globalSearch.addEventListener('input', (e) => {
     state.search = e.target.value;
     el.btnClearSearch.classList.toggle('hidden', state.search.length === 0);
+    syncUrlHash(false);
     renderAll();
   });
 
@@ -608,18 +1185,138 @@ function bindEvents() {
     state.search = '';
     el.globalSearch.value = '';
     el.btnClearSearch.classList.add('hidden');
+    syncUrlHash(false);
     renderAll();
   });
 
+  // Filtro ao vivo dentro do Inspetor de Backups
+  el.previewInspector.addEventListener('input', (e) => {
+    if (e.target.id === 'archive-filter-input' && state.selectedFile) {
+      state.archiveInspector.filter = e.target.value;
+      const pos = e.target.selectionStart;
+      renderArchiveInspector(el.previewInspector, state.selectedFile, state.archiveInspector);
+      const nextInput = document.getElementById('archive-filter-input');
+      if (nextInput) {
+        nextInput.focus();
+        nextInput.setSelectionRange(pos, pos);
+      }
+    }
+  });
+
+  // Command Palette input & teclas
+  el.paletteInput.addEventListener('input', () => {
+    state.paletteActiveIdx = 0;
+    state.paletteItems = buildPaletteCandidates(el.paletteInput.value);
+    renderPalette();
+  });
+
+  el.paletteInput.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (state.paletteItems.length) {
+        state.paletteActiveIdx = (state.paletteActiveIdx + 1) % state.paletteItems.length;
+        renderPalette();
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (state.paletteItems.length) {
+        state.paletteActiveIdx = (state.paletteActiveIdx - 1 + state.paletteItems.length) % state.paletteItems.length;
+        renderPalette();
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const chosen = state.paletteItems[state.paletteActiveIdx];
+      if (chosen) {
+        closeModal('modal-palette');
+        chosen.run();
+      }
+    }
+  });
+
+  el.paletteResults.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-palette-idx]');
+    if (!btn) return;
+    const chosen = state.paletteItems[Number(btn.dataset.paletteIdx)];
+    if (chosen) {
+      closeModal('modal-palette');
+      chosen.run();
+    }
+  });
+
+  // Atalhos globais de teclado (Cmd+K, Cmd+A, Setas no Preview, Esc)
   document.addEventListener('keydown', (e) => {
+    const inField = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName || '');
+
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      el.globalSearch.focus();
-      el.globalSearch.select();
-    } else if (e.key === 'Escape') {
-      document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach((m) => m.classList.add('hidden'));
-      el.sidebar.classList.remove('open');
+      if (el.modalPalette.classList.contains('hidden')) openCommandPalette();
+      else closeModal('modal-palette');
+      return;
     }
+
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a' && !inField) {
+      if (state.currentVisibleFiles.length > 0) {
+        e.preventDefault();
+        selectAllVisible();
+      }
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      const openModals = document.querySelectorAll('.modal-backdrop:not(.hidden)');
+      if (openModals.length > 0) {
+        openModals.forEach((m) => m.classList.add('hidden'));
+        return;
+      }
+      if (state.selectedKeys.size > 0) {
+        clearMultiSelection();
+        return;
+      }
+      if (state.selectedFile) {
+        state.selectedFile = null;
+        renderPreviewDrawer(null, el);
+        renderAll();
+        return;
+      }
+      el.sidebar.classList.remove('open');
+      return;
+    }
+
+    if (!inField && state.selectedFile && document.querySelectorAll('.modal-backdrop:not(.hidden)').length === 0) {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        stepPreviewFile(1);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        stepPreviewFile(-1);
+      }
+    }
+  });
+
+  // Colar (Cmd+V / Ctrl+V) print ou arquivo direto no Drive!
+  window.addEventListener('paste', (e) => {
+    const tag = document.activeElement?.tagName || '';
+    const files = Array.from(e.clipboardData?.files || []);
+    if (files.length === 0) return;
+    if (['INPUT', 'TEXTAREA'].includes(tag) && e.clipboardData?.getData('text/plain')) return;
+
+    e.preventDefault();
+    const target = getDefaultUploadTarget();
+    const prefix = target.prefix || (state.nav.mode === 'overview' ? 'colados/' : '');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+
+    const prepared = files.map((f, i) => {
+      let name = f.name;
+      if (!name || name === 'image.png' || name === 'blob') {
+        const ext = (f.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
+        name = `captura-${stamp}${files.length > 1 ? `-${i + 1}` : ''}.${ext}`;
+      }
+      const renamed = new File([f], name, { type: f.type });
+      return { file: renamed, relPath: name };
+    });
+
+    toast(`Enviando ${prepared.length} item(ns) colado(s) para s3://${target.bucket}/${prefix}…`, 'info');
+    enqueueBackgroundUploads(prepared, target.bucket, prefix, { autoShareSingle: prepared.length === 1 });
   });
 
   el.typeFilters.addEventListener('click', (e) => {
@@ -627,6 +1324,7 @@ function bindEvents() {
     if (!btn) return;
     state.typeFilter = btn.dataset.type;
     el.typeFilters.querySelectorAll('.filter-pill').forEach((p) => p.classList.toggle('active', p === btn));
+    syncUrlHash(false);
     renderAll();
   });
 
@@ -654,12 +1352,97 @@ function bindEvents() {
     openModal('modal-bucket');
     setTimeout(() => el.inputBucketName.focus(), 50);
   });
+
+  el.btnPrevFile.addEventListener('click', () => stepPreviewFile(-1));
+  el.btnNextFile.addEventListener('click', () => stepPreviewFile(1));
   el.btnClosePreview.addEventListener('click', () => {
     state.selectedFile = null;
     renderPreviewDrawer(null, el);
     renderAll();
   });
 
+  // Bulk Bar buttons
+  el.btnBulkSelectAll.addEventListener('click', selectAllVisible);
+  el.btnBulkClear.addEventListener('click', clearMultiSelection);
+
+  el.btnBulkZip.addEventListener('click', () => {
+    const selected = getSelectedObjects();
+    if (!selected.length) return;
+    triggerStreamingZipDownload({
+      filename: `selecao-${selected.length}-arquivos.zip`,
+      items: selected.map((o) => ({ bucket: o.bucket, key: o.key, archivePath: o.name })),
+    });
+    toast(`Gerando download .zip com ${selected.length} arquivo(s)…`, 'info');
+  });
+
+  el.btnBulkShare.addEventListener('click', () => {
+    const selected = getSelectedObjects();
+    if (!selected.length) return;
+    if (selected.length === 1) {
+      openShareModal({ kind: 'file', bucket: selected[0].bucket, key: selected[0].key, title: selected[0].name });
+    } else {
+      openShareModal({
+        kind: 'collection',
+        items: selected.map((o) => ({ bucket: o.bucket, key: o.key })),
+        title: `Pacote com ${selected.length} arquivos`,
+      });
+    }
+  });
+
+  el.btnBulkLinks.addEventListener('click', async () => {
+    const selected = getSelectedObjects();
+    if (!selected.length) return;
+    try {
+      const res = await bulkPresignObjects(
+        selected.map((o) => ({ bucket: o.bucket, key: o.key })),
+        86400
+      );
+      const joined = (res.links || []).map((l) => l.url).join('\n');
+      await copyText(joined, `${res.links.length} link(s) temporário(s)`);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  el.btnBulkMove.addEventListener('click', () => {
+    const selected = getSelectedObjects();
+    if (!selected.length) return;
+    const target = getDefaultUploadTarget();
+    el.bulkMoveBucket.value = target.bucket;
+    el.bulkMovePrefix.value = target.prefix;
+    el.bulkMoveHint.textContent = `${formatNumber(selected.length)} arquivo(s) serão movidos mantendo seus nomes originais.`;
+    openModal('modal-bulk-move');
+  });
+
+  el.btnBulkDelete.addEventListener('click', () => {
+    const selected = getSelectedObjects();
+    if (!selected.length) return;
+    const totalBytes = selected.reduce((a, b) => a + (b.size || 0), 0);
+    state.pendingDelete = {
+      mode: 'bulk',
+      items: selected.map((o) => ({ bucket: o.bucket, key: o.key })),
+    };
+    el.deleteMessage.textContent = `Tem certeza que deseja excluir definitivamente ${selected.length} arquivo(s) (${formatBytes(totalBytes)}) do Garage S3?`;
+    el.deleteTargetBox.textContent = selected
+      .slice(0, 8)
+      .map((o) => `s3://${o.bucket}/${o.key}`)
+      .concat(selected.length > 8 ? [`… e mais ${selected.length - 8} arquivo(s)`] : [])
+      .join('\n');
+    openModal('modal-delete');
+  });
+
+  // Upload tray controls
+  el.btnTrayToggle.addEventListener('click', () => {
+    state.trayMinimized = !state.trayMinimized;
+    renderUploadTray();
+  });
+
+  el.btnTrayClose.addEventListener('click', () => {
+    state.trayItems = state.trayItems.filter((i) => i.status === 'pending' || i.status === 'uploading');
+    renderUploadTray();
+  });
+
+  // Modal close backdrop
   document.addEventListener('click', (e) => {
     const closeBtn = e.target.closest('[data-close-modal]');
     if (closeBtn) {
@@ -671,7 +1454,77 @@ function bindEvents() {
     }
   });
 
+  // Delegated workspace/sidebar clicks
   document.addEventListener('click', async (e) => {
+    const checkAll = e.target.closest('[data-check-all-visible]');
+    if (checkAll) {
+      e.stopPropagation();
+      selectAllVisible();
+      return;
+    }
+
+    const checkBtn = e.target.closest('[data-toggle-check]');
+    if (checkBtn) {
+      e.stopPropagation();
+      const id = checkBtn.dataset.toggleCheck;
+      const idx = Number(checkBtn.dataset.visibleIdx);
+      if (e.shiftKey && state.lastCheckedIdx !== null && !Number.isNaN(idx) && state.currentVisibleFiles.length) {
+        const start = Math.min(state.lastCheckedIdx, idx);
+        const end = Math.max(state.lastCheckedIdx, idx);
+        const shouldSelect = !state.selectedKeys.has(id);
+        for (let i = start; i <= end; i += 1) {
+          const item = state.currentVisibleFiles[i];
+          if (!item) continue;
+          const fid = makeFileId(item.bucket, item.key);
+          if (shouldSelect) state.selectedKeys.add(fid);
+          else state.selectedKeys.delete(fid);
+        }
+      } else {
+        if (state.selectedKeys.has(id)) state.selectedKeys.delete(id);
+        else state.selectedKeys.add(id);
+      }
+      if (!Number.isNaN(idx)) state.lastCheckedIdx = idx;
+      renderAll();
+      return;
+    }
+
+    const shareFileBtn = e.target.closest('[data-share-file-bucket]');
+    if (shareFileBtn) {
+      e.stopPropagation();
+      openShareModal({
+        kind: 'file',
+        bucket: shareFileBtn.dataset.shareFileBucket,
+        key: shareFileBtn.dataset.shareFileKey,
+        title: shareFileBtn.dataset.shareFileName,
+      });
+      return;
+    }
+
+    const shareFolderBtn = e.target.closest('[data-share-folder-bucket]');
+    if (shareFolderBtn) {
+      e.stopPropagation();
+      openShareModal({
+        kind: 'folder',
+        bucket: shareFolderBtn.dataset.shareFolderBucket,
+        prefix: shareFolderBtn.dataset.shareFolderPrefix || '',
+        title: shareFolderBtn.dataset.shareFolderName || shareFolderBtn.dataset.shareFolderBucket,
+      });
+      return;
+    }
+
+    const revokeBtn = e.target.closest('[data-revoke-share]');
+    if (revokeBtn) {
+      e.stopPropagation();
+      try {
+        await revokeShare(revokeBtn.dataset.revokeShare);
+        toast('Link compartilhado revogado imediatamente.', 'success');
+        await openSharesTab();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+      return;
+    }
+
     if (e.target.closest('[data-stop-prop="1"]')) return;
 
     if (e.target.closest('#btn-reset-filters')) {
@@ -680,6 +1533,7 @@ function bindEvents() {
       el.globalSearch.value = '';
       el.btnClearSearch.classList.add('hidden');
       el.typeFilters.querySelectorAll('.filter-pill').forEach((p) => p.classList.toggle('active', p.dataset.type === 'all'));
+      syncUrlHash(false);
       renderAll();
       return;
     }
@@ -688,10 +1542,35 @@ function bindEvents() {
       openUploadModal();
       return;
     }
+    if (e.target.closest('#btn-hero-drop-link')) {
+      openShareModal({ kind: 'drop' });
+      return;
+    }
     if (e.target.closest('#btn-hero-new-bucket')) {
       el.inputBucketName.value = '';
       openModal('modal-bucket');
       setTimeout(() => el.inputBucketName.focus(), 50);
+      return;
+    }
+    if (e.target.closest('#btn-zip-current-project')) {
+      if (state.currentVisibleFiles.length) {
+        const proj = state.overview.projects.find((p) => p.id === state.nav.projectId);
+        triggerStreamingZipDownload({
+          filename: `${proj?.id || 'projeto'}.zip`,
+          items: state.currentVisibleFiles.map((f) => ({ bucket: f.bucket, key: f.key, archivePath: f.key })),
+        });
+      }
+      return;
+    }
+    if (e.target.closest('#btn-share-current-project')) {
+      if (state.currentVisibleFiles.length) {
+        const proj = state.overview.projects.find((p) => p.id === state.nav.projectId);
+        openShareModal({
+          kind: 'collection',
+          items: state.currentVisibleFiles.map((f) => ({ bucket: f.bucket, key: f.key })),
+          title: proj?.name || 'Projeto',
+        });
+      }
       return;
     }
     if (e.target.closest('#btn-open-new-folder')) {
@@ -733,7 +1612,7 @@ function bindEvents() {
       e.stopPropagation();
       try {
         const res = await presignObject(presignBtn.dataset.copyPresignBucket, presignBtn.dataset.copyPresignKey, 86400);
-        await copyText(res.url, 'Link temporário (24h)');
+        await copyText(res.url, 'Link S3 temporário (24h)');
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -753,7 +1632,7 @@ function bindEvents() {
     const delBtn = e.target.closest('[data-delete-bucket]');
     if (delBtn) {
       e.stopPropagation();
-      state.pendingDelete = { bucket: delBtn.dataset.deleteBucket, key: delBtn.dataset.deleteKey };
+      state.pendingDelete = { mode: 'single', bucket: delBtn.dataset.deleteBucket, key: delBtn.dataset.deleteKey };
       el.deleteMessage.textContent = 'Tem certeza que deseja remover definitivamente este objeto do Garage S3?';
       el.deleteTargetBox.textContent = `s3://${state.pendingDelete.bucket}/${state.pendingDelete.key}`;
       openModal('modal-delete');
@@ -762,97 +1641,106 @@ function bindEvents() {
 
     const navBtn = e.target.closest('[data-nav]');
     if (navBtn) {
-      state.nav.mode = navBtn.dataset.nav;
-      state.nav.projectId = null;
-      state.nav.bucket = null;
-      state.nav.prefix = '';
-      el.sidebar.classList.remove('open');
-      renderAll();
+      if (navBtn.dataset.nav === 'shares') {
+        await openSharesTab();
+      } else {
+        navigateTo({ mode: navBtn.dataset.nav });
+      }
       return;
     }
 
     const projBucketBtn = e.target.closest('[data-project-bucket]');
     if (projBucketBtn) {
       state.nav.projectBucketFilter = projBucketBtn.dataset.projectBucket;
+      syncUrlHash(false);
       renderAll();
       return;
     }
 
     const projTarget = e.target.closest('[data-open-project]');
     if (projTarget) {
-      state.nav.mode = 'project';
-      state.nav.projectId = projTarget.dataset.openProject;
-      state.nav.projectBucketFilter = 'all';
-      state.nav.bucket = null;
-      state.nav.prefix = '';
-      el.sidebar.classList.remove('open');
-      renderAll();
+      navigateTo({ mode: 'project', projectId: projTarget.dataset.openProject });
       return;
     }
 
     const folderTarget = e.target.closest('[data-open-folder-bucket]');
     if (folderTarget) {
-      state.nav.mode = 'bucket';
-      state.nav.bucket = folderTarget.dataset.openFolderBucket;
-      state.nav.prefix = folderTarget.dataset.openFolderPrefix || '';
-      state.nav.projectId = null;
-      el.sidebar.classList.remove('open');
-      renderAll();
+      navigateTo({
+        mode: 'bucket',
+        bucket: folderTarget.dataset.openFolderBucket,
+        prefix: folderTarget.dataset.openFolderPrefix || '',
+      });
       return;
     }
 
     const bucketTarget = e.target.closest('[data-open-bucket]');
     if (bucketTarget) {
-      state.nav.mode = 'bucket';
-      state.nav.bucket = bucketTarget.dataset.openBucket;
-      state.nav.prefix = '';
-      state.nav.projectId = null;
-      el.sidebar.classList.remove('open');
-      renderAll();
+      navigateTo({ mode: 'bucket', bucket: bucketTarget.dataset.openBucket, prefix: '' });
       return;
     }
 
     const fileTarget = e.target.closest('[data-select-bucket]');
     if (fileTarget) {
+      if (e.metaKey || e.ctrlKey || e.shiftKey) {
+        const id = makeFileId(fileTarget.dataset.selectBucket, fileTarget.dataset.selectKey);
+        const idx = Number(fileTarget.dataset.visibleIdx);
+        if (e.shiftKey && state.lastCheckedIdx !== null && !Number.isNaN(idx)) {
+          const start = Math.min(state.lastCheckedIdx, idx);
+          const end = Math.max(state.lastCheckedIdx, idx);
+          for (let i = start; i <= end; i += 1) {
+            const it = state.currentVisibleFiles[i];
+            if (it) state.selectedKeys.add(makeFileId(it.bucket, it.key));
+          }
+        } else if (state.selectedKeys.has(id)) {
+          state.selectedKeys.delete(id);
+        } else {
+          state.selectedKeys.add(id);
+        }
+        if (!Number.isNaN(idx)) state.lastCheckedIdx = idx;
+        renderAll();
+        return;
+      }
       selectFile(fileTarget.dataset.selectBucket, fileTarget.dataset.selectKey);
     }
   });
 
+  // Upload modal inputs -> envia imediatamente para a bandeja em 2º plano!
   el.btnPickFiles.addEventListener('click', () => el.inputFiles.click());
   el.btnPickFolder.addEventListener('click', () => el.inputFolder.click());
   el.inputFiles.addEventListener('change', (e) => {
-    addFilesToQueue(e.target.files);
+    const entries = Array.from(e.target.files || []).map((file) => ({ file, relPath: file.name }));
+    enqueueBackgroundUploads(entries, el.uploadBucket.value, el.uploadPrefix.value);
     e.target.value = '';
   });
   el.inputFolder.addEventListener('change', (e) => {
-    addFilesToQueue(e.target.files);
+    const entries = Array.from(e.target.files || []).map((file) => ({
+      file,
+      relPath: file.webkitRelativePath || file.name,
+    }));
+    enqueueBackgroundUploads(entries, el.uploadBucket.value, el.uploadPrefix.value);
     e.target.value = '';
   });
-  el.btnClearQueue.addEventListener('click', () => {
-    state.uploadQueue = [];
-    renderUploadQueue();
-  });
-  el.btnStartUpload.addEventListener('click', runUploadQueue);
 
   el.uploadDropzone.addEventListener('dragover', (e) => {
     e.preventDefault();
     el.uploadDropzone.classList.add('dragover');
   });
-  el.uploadDropzone.addEventListener('dragleave', () => {
-    el.uploadDropzone.classList.remove('dragover');
-  });
-  el.uploadDropzone.addEventListener('drop', (e) => {
+  el.uploadDropzone.addEventListener('dragleave', () => el.uploadDropzone.classList.remove('dragover'));
+  el.uploadDropzone.addEventListener('drop', async (e) => {
     e.preventDefault();
     el.uploadDropzone.classList.remove('dragover');
-    if (e.dataTransfer?.files?.length) addFilesToQueue(e.dataTransfer.files);
+    const entries = await extractDroppedFileEntries(e.dataTransfer);
+    enqueueBackgroundUploads(entries, el.uploadBucket.value, el.uploadPrefix.value);
   });
 
+  // Global fullscreen Drag & Drop (suporta pastas recursivas direto na tela!)
   let dragDepth = 0;
   window.addEventListener('dragenter', (e) => {
     if (!e.dataTransfer?.types?.includes('Files')) return;
+    if (!el.modalUpload.classList.contains('hidden')) return;
     dragDepth += 1;
     const target = getDefaultUploadTarget();
-    el.dropOverlayTarget.textContent = `Destino: s3://${target.bucket}/${target.prefix}`;
+    el.dropOverlayTarget.textContent = `Destino automático: s3://${target.bucket}/${target.prefix}`;
     el.dropOverlay.classList.remove('hidden');
   });
   window.addEventListener('dragover', (e) => {
@@ -862,17 +1750,77 @@ function bindEvents() {
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) el.dropOverlay.classList.add('hidden');
   });
-  window.addEventListener('drop', (e) => {
+  window.addEventListener('drop', async (e) => {
     dragDepth = 0;
     el.dropOverlay.classList.add('hidden');
     if (!el.modalUpload.classList.contains('hidden')) return;
-    if (e.dataTransfer?.files?.length) {
+    if (e.dataTransfer?.types?.includes('Files')) {
       e.preventDefault();
-      openUploadModal();
-      addFilesToQueue(e.dataTransfer.files);
+      const entries = await extractDroppedFileEntries(e.dataTransfer);
+      if (entries.length > 0) {
+        const target = getDefaultUploadTarget();
+        enqueueBackgroundUploads(entries, target.bucket, target.prefix);
+      }
     }
   });
 
+  // Share form submit
+  el.formShare.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!state.shareDraft) return;
+    const d = state.shareDraft;
+    const payload = {
+      kind: d.kind,
+      title: el.shareTitleInput.value.trim(),
+      note: el.shareNoteInput.value.trim(),
+      expiresIn: el.shareExpiresSelect.value,
+      bucket: d.kind === 'drop' ? el.shareDropBucket.value : d.bucket,
+      key: d.key || null,
+      prefix: d.kind === 'drop' ? el.shareDropPrefix.value.trim() : d.prefix ?? null,
+      items: d.items || null,
+      allowUpload: d.kind === 'drop' ? true : el.shareAllowUpload.checked,
+    };
+
+    try {
+      const res = await createShare(payload);
+      el.shareResultUrl.value = res.shareUrl;
+      el.btnOpenCreatedShare.href = res.shareUrl;
+      el.shareResultBox.classList.remove('hidden');
+      el.btnSubmitShare.classList.add('hidden');
+      await copyText(res.shareUrl, 'Link curto (/s/)');
+      await loadOverview(false);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  el.btnCopyCreatedShare.addEventListener('click', () => {
+    if (el.shareResultUrl.value) copyText(el.shareResultUrl.value, 'Link curto');
+  });
+
+  // Bulk Move form submit
+  el.formBulkMove.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const selected = getSelectedObjects();
+    if (!selected.length) return;
+    const targetBucket = el.bulkMoveBucket.value;
+    const targetPrefix = el.bulkMovePrefix.value.trim();
+    try {
+      const res = await bulkMoveObjects(
+        selected.map((o) => ({ bucket: o.bucket, key: o.key })),
+        targetBucket,
+        targetPrefix
+      );
+      closeModal('modal-bulk-move');
+      state.selectedKeys.clear();
+      toast(`${res.moved} arquivo(s) movido(s) com sucesso.`, 'success');
+      await loadOverview(true);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  // Folder / Bucket / Single Move / Delete forms
   el.formFolder.addEventListener('submit', async (e) => {
     e.preventDefault();
     const target = getDefaultUploadTarget();
@@ -883,9 +1831,7 @@ function bindEvents() {
       await createFolder(target.bucket, fullPath);
       closeModal('modal-folder');
       toast(`Pasta "${fullPath}/" criada em ${target.bucket}.`, 'success');
-      state.nav.mode = 'bucket';
-      state.nav.bucket = target.bucket;
-      state.nav.prefix = `${fullPath}/`;
+      navigateTo({ mode: 'bucket', bucket: target.bucket, prefix: `${fullPath}/` });
       await loadOverview(true);
     } catch (err) {
       toast(err.message, 'error');
@@ -899,9 +1845,7 @@ function bindEvents() {
       await createBucket(name);
       closeModal('modal-bucket');
       toast(`Bucket "${name}" criado com sucesso no Garage S3.`, 'success');
-      state.nav.mode = 'bucket';
-      state.nav.bucket = name;
-      state.nav.prefix = '';
+      navigateTo({ mode: 'bucket', bucket: name, prefix: '' });
       await loadOverview(true);
     } catch (err) {
       toast(err.message, 'error');
@@ -927,14 +1871,24 @@ function bindEvents() {
 
   el.btnConfirmDelete.addEventListener('click', async () => {
     if (!state.pendingDelete) return;
-    const { bucket, key } = state.pendingDelete;
     try {
-      await deleteObject(bucket, key, false);
-      closeModal('modal-delete');
-      toast(`Excluído: s3://${bucket}/${key}`, 'success');
-      if (state.selectedFile && state.selectedFile.bucket === bucket && state.selectedFile.key === key) {
+      if (state.pendingDelete.mode === 'bulk') {
+        const res = await bulkDeleteObjects(state.pendingDelete.items);
+        closeModal('modal-delete');
+        state.selectedKeys.clear();
         state.selectedFile = null;
         renderPreviewDrawer(null, el);
+        toast(`${res.deleted} arquivo(s) excluído(s) do Garage S3.`, 'success');
+      } else {
+        const { bucket, key } = state.pendingDelete;
+        await deleteObject(bucket, key, false);
+        closeModal('modal-delete');
+        toast(`Excluído: s3://${bucket}/${key}`, 'success');
+        state.selectedKeys.delete(makeFileId(bucket, key));
+        if (state.selectedFile && state.selectedFile.bucket === bucket && state.selectedFile.key === key) {
+          state.selectedFile = null;
+          renderPreviewDrawer(null, el);
+        }
       }
       await loadOverview(true);
     } catch (err) {
@@ -946,6 +1900,7 @@ function bindEvents() {
 if (window.location.protocol === 'file:') {
   el.offlineBanner.classList.remove('hidden');
 } else {
+  applyStateFromHash();
   bindEvents();
   loadOverview(false);
 }

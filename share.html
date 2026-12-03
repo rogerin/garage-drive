@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arquivos Compartilhados — Garage Drive</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Poppins:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body class="share-page-body">
+  <header class="share-topbar">
+    <div class="share-topbar-inner">
+      <div class="share-brand-group">
+        <img
+          src="/assets/logo-dark"
+          alt="Drive"
+          class="share-brand-logo"
+          onerror="this.style.display='none'; document.getElementById('share-brand-fallback').classList.remove('hidden');"
+        />
+        <span id="share-brand-fallback" class="brand-fallback hidden" style="margin:0">Garage Drive</span>
+        <div class="brand-dual-bar compact" aria-hidden="true"><span></span><span></span></div>
+      </div>
+      <div id="share-topbar-actions" class="share-topbar-actions"></div>
+    </div>
+  </header>
+
+  <main id="share-main" class="share-main">
+    <div class="loading-state">
+      <div class="spinner" aria-hidden="true"></div>
+      <p>Carregando entrega compartilhada…</p>
+    </div>
+  </main>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script type="module" src="/js/share.js"></script>
+</body>
+</html>
