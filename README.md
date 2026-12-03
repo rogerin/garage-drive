@@ -2,7 +2,9 @@
 
 **Seu próprio Google Drive open-source, leve e auto-hospedado para [Garage S3](https://garagehq.deuxfleurs.fr/).**
 
-Construído em **HTML, CSS e JavaScript puro** com uma ponte Node.js **zero-dependências** (`node_modules` = 0). Permite navegar por todos os seus buckets S3, agrupar arquivos automaticamente por **projetos**, assistir vídeos com streaming (`Range`) e **capas/miniaturas automáticas via `ffmpeg`**, enviar arquivos grandes sem bater no limite de 100 MB do Cloudflare Tunnel (upload multipart em blocos de 20 MB) e compartilhar arquivos privados com links temporários (24h).
+Construído em **HTML, CSS e JavaScript puro** com uma ponte Node.js **zero-dependências** (`node_modules` = 0). Permite navegar por todos os seus buckets S3, agrupar arquivos automaticamente por **projetos**, assistir vídeos com streaming (`Range`) e **capas/miniaturas automáticas via `ffmpeg`**, enviar arquivos grandes sem bater no limite de 100 MB do Cloudflare Tunnel (upload multipart em blocos de 20 MB) e compartilhar arquivos privados com links curtos (`/s/:code`) ou temporários (24h).
+
+📖 **Novo:** consulte o [**Manual Completo de Uso (`MANUAL.md`)**](MANUAL.md) com todos os atalhos e fluxos da v2.0.
 
 ---
 

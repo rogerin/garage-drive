@@ -1,0 +1,73 @@
+# Manual de Uso — Garage Drive (v2.0)
+
+Guia prático completo para aproveitar todos os recursos de produtividade do **Garage Drive**.
+
+---
+
+## 1. Visão Geral da Interface
+
+1. **Barra Lateral Esquerda:**
+   - **Meu Drive:** painel geral com espaço ocupado, projetos agrupados, todos os buckets e envios recentes.
+   - **Recentes:** últimos 120 arquivos publicados em qualquer bucket.
+   - **Favoritos:** itens marcados com estrela (`★`) neste navegador.
+   - **Links Compartilhados:** painel central de todos os links curtos `/s/:code` criados, com contagem de acessos e revogação em 1 clique.
+   - **Projetos Agrupados:** reúne arquivos por projeto (regras em `projects.json` + detecção automática pelo 1º nível de pasta), mesmo distribuídos entre buckets diferentes.
+   - **Buckets S3:** navegação completa por pastas virtuais e criação de novos buckets (`+ Novo`).
+2. **Barra Superior:**
+   - Busca instantânea por nome, caminho, bucket ou projeto;
+   - Botão **`Ir para… ⌘K`** (Command Palette estilo Spotlight);
+   - Botão **`Receber Arquivos`** para criar links públicos de upload (Drop Request).
+3. **Gaveta Lateral Direita (Preview & Inspetor):**
+   - Exibe player de vídeo/áudio, imagem, PDF, prévia de código/texto, metadados S3, navegação rápida (`‹` / `›`) e o **Inspetor de Backups** para arquivos `.zip` e `.tar*`.
+
+---
+
+## 2. Atalhos de Teclado
+
+| Atalho | Ação |
+|---|---|
+| **`⌘K` / `Ctrl+K`** | Abre a **Command Palette** para saltar para pastas, projetos, arquivos ou ações |
+| **`⌘V` / `Ctrl+V`** | **Cola um print ou arquivo copiado**, envia em 2º plano e já copia o link curto `/s/` (7 dias) |
+| **`⌘A` / `Ctrl+A`** | Seleciona ou desmarca todos os arquivos visíveis na tela |
+| **`Shift + Clique`** | Seleciona um intervalo contínuo de arquivos |
+| **`⌘/Ctrl + Clique`** | Alterna a seleção de um card/linha sem abrir o preview |
+| **`←` / `→`** (ou `↑` / `↓`) | Com o preview aberto, avança ou volta entre os arquivos da lista atual |
+| **`Esc`** | Fecha modais → limpa seleção múltipla → fecha a gaveta de preview |
+
+---
+
+## 3. Uploads em 2º Plano, Pastas Recursivas e `⌘V`
+
+- **Arrastar e Soltar na Tela:** arraste arquivos ou **pastas inteiras** do computador para qualquer área do Drive. Toda a hierarquia de subpastas é mantida automaticamente.
+- **Bandeja Flutuante (Canto Inferior Direito):** os uploads rodam em paralelo em segundo plano — você pode minimizar a bandeja (`—`) e continuar navegando ou assistindo vídeos enquanto sobe vários GB.
+- **Arquivos Grandes (`> 20 MB`):** usam automaticamente **S3 Multipart Upload em blocos de 20 MB**, funcionando sem erro `413` mesmo atrás do plano gratuito da Cloudflare (limite de 100 MB por requisição).
+- **Colar Print ou Arquivo (`⌘V`):** copie uma captura de tela ou arquivo e pressione `⌘V` no Drive. O arquivo sobe imediatamente e o link curto `/s/` já vai direto para a sua área de transferência.
+
+---
+
+## 4. Seleção em Lote e Download `.zip` via Streaming
+
+- **Ações em Massa:** marque múltiplos arquivos (checkbox, `Shift+Clique` ou `⌘A`) para abrir a barra flutuante inferior com:
+  - **Baixar `.zip`** (streaming direto no servidor, sem usar espaço temporário em disco);
+  - **Compartilhar (`/s/`)** (cria uma única página pública com a coleção selecionada);
+  - **Copiar Links** (gera todas as URLs S3 pré-assinadas de 24h de uma vez);
+  - **Mover** (transfere todos os selecionados para outro bucket/pasta);
+  - **Excluir** (remoção em lote com confirmação).
+- **Download `.zip` de Pastas e Projetos:** clique em **`Baixar .zip`** no topo de qualquer pasta/projeto ou no ícone de download que aparece ao passar o mouse sobre qualquer pasta.
+
+---
+
+## 5. Links Curtos de Entrega (`/s/:code`) e Drop Requests
+
+- **Página Pública de Entrega:** clique em **`Compartilhar (/s/)`** em um arquivo, pasta, projeto ou seleção em lote. Escolha título, mensagem opcional e validade (`1h`, `24h`, `7d`, `30d` ou `Sem expirar`). Quem receber o link assiste aos vídeos e baixa os arquivos (individuais ou tudo em `.zip`) sem precisar de login no seu Drive.
+- **Receber Arquivos de Terceiros (Drop Request):** clique em **`Receber Arquivos`** no topo da tela, escolha o bucket e a pasta de destino e envie o link gerado. Terceiros conseguem enviar arquivos pesados (com multipart de 20 MB) direto para aquela pasta, sem ver nenhum outro arquivo seu.
+- **Controle Total:** em **Links Compartilhados** na barra lateral, acompanhe o número de visualizações e clique em **Revogar** para desativar qualquer link instantaneamente.
+
+---
+
+## 6. Inspetor de Backups (`.zip`, `.tar.zst`, `.tar.gz`, `.tar`)
+
+Ao clicar em um arquivo compactado suportado:
+1. O servidor lê apenas o diretório central via `HTTP Range` (para `.zip`) ou percorre o stream local (para `.tar.zst` / `.tar.gz` / `.tar`), exibindo todos os arquivos internos e o tamanho descompactado.
+2. Use o campo de busca **"Filtrar arquivo dentro do backup…"** para localizar qualquer item.
+3. Clique em **`Extrair`** ao lado do item desejado para baixar **apenas aquele arquivo** em segundos, sem precisar transferir o backup completo.
