@@ -198,7 +198,7 @@ Pronto! Acesse `https://drive.seu-dominio.com`, entre com o administrador defini
 
 ## Usuários, Meu Espaço e Compartilhamento (v2.4)
 
-- **Tela de login própria** (`/login`): animação à esquerda, acesso à direita, aba **Criar conta**.
+- **Tela de login própria** (`/login`): animação à esquerda, acesso à direita, aba **Criar conta**. Entra com usuário ou e-mail (`DRIVE_ADMIN_EMAIL` define o e-mail do admin).
 - **Cadastro público** controlado por `DRIVE_SIGNUP_MODE`: `approval` (padrão: a conta fica pendente até o admin aprovar), `open` (entra direto) ou `closed` (só o admin cria).
 - **Administrador:** vê todos os buckets e projetos, aprova, desativa, promove, redefine senha e remove usuários pelo menu do avatar → *Gerenciar usuários*.
 - **Usuário comum:** vê apenas o **próprio espaço** (`s3://drive-users/<usuario>/`, configurável em `DRIVE_USERS_BUCKET`) e as pastas que compartilharam com ele. O servidor valida a permissão em todas as rotas (leitura, upload, mover, excluir, zip, links `/s/`, review e inspetor de backups).

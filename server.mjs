@@ -134,6 +134,7 @@ const config = {
   adminUser: getEnv('DRIVE_ADMIN_USER', getEnv('DRIVE_AUTH_USER', '')),
   adminPass: getEnv('DRIVE_ADMIN_PASS', getEnv('DRIVE_AUTH_PASS', '')),
   adminName: getEnv('DRIVE_ADMIN_NAME', ''),
+  adminEmail: getEnv('DRIVE_ADMIN_EMAIL', ''),
   usersBucket: getEnv('DRIVE_USERS_BUCKET', 'drive-users'),
   signupMode: getEnv('DRIVE_SIGNUP_MODE', 'approval'), // approval | open | closed
   sessionDays: Number(getEnv('DRIVE_SESSION_DAYS', '30')),
@@ -254,6 +255,18 @@ function findUser(username) {
   return usersMemory.find((x) => x.username === u) || null;
 }
 
+// Login aceita usuário ou e-mail
+function findUserByLogin(login) {
+  const v = String(login || '').trim().toLowerCase();
+  if (!v.includes('@')) return findUser(v);
+  return usersMemory.find((x) => String(x.email || '').toLowerCase() === v) || null;
+}
+
+function isEmailTaken(email, exceptUsername = '') {
+  const e = String(email || '').trim().toLowerCase();
+  return Boolean(e) && usersMemory.some((x) => x.username !== exceptUsername && String(x.email || '').toLowerCase() === e);
+}
+
 function publicUserView(user) {
   if (!user) return null;
   return {
@@ -297,7 +310,7 @@ async function bootstrapAccounts() {
     const admin = {
       username,
       name: config.adminName || username,
-      email: '',
+      email: String(config.adminEmail || '').trim().toLowerCase(),
       role: 'admin',
       status: 'active',
       passwordHash: hashPassword(config.adminPass),
@@ -2275,7 +2288,7 @@ async function handleAccountRoutes(req, res, pathname, user) {
       sendJson(res, 429, { error: 'Muitas tentativas. Aguarde 15 minutos e tente de novo.' });
       return true;
     }
-    const found = findUser(username);
+    const found = findUserByLogin(username);
     const ok = found && verifyPassword(password, found.passwordHash);
     if (!ok) {
       registerLoginFailure(req, username);
@@ -2327,6 +2340,11 @@ async function handleAccountRoutes(req, res, pathname, user) {
     if (findUser(username)) {
       registerLoginFailure(req, 'signup');
       sendJson(res, 409, { error: 'Este usuário já existe. Escolha outro.' });
+      return true;
+    }
+    if (isEmailTaken(email)) {
+      registerLoginFailure(req, 'signup');
+      sendJson(res, 409, { error: 'Já existe uma conta com este e-mail.' });
       return true;
     }
     const status = config.signupMode === 'open' ? 'active' : 'pending';
@@ -2512,6 +2530,10 @@ async function handleAccountRoutes(req, res, pathname, user) {
         sendJson(res, 409, { error: 'Este usuário já existe.' });
         return true;
       }
+      if (isEmailTaken(body.email)) {
+        sendJson(res, 409, { error: 'Já existe uma conta com este e-mail.' });
+        return true;
+      }
       const pwErr = validatePasswordStrength(body.password);
       if (pwErr) {
         sendJson(res, 400, { error: pwErr });
@@ -2565,7 +2587,13 @@ async function handleAccountRoutes(req, res, pathname, user) {
         target.role = body.role === 'admin' ? 'admin' : 'user';
       }
       if (body.name !== undefined) target.name = String(body.name).trim().slice(0, 80) || target.username;
-      if (body.email !== undefined) target.email = String(body.email).trim().slice(0, 120);
+      if (body.email !== undefined) {
+        if (isEmailTaken(body.email, target.username)) {
+          sendJson(res, 409, { error: 'Já existe uma conta com este e-mail.' });
+          return true;
+        }
+        target.email = String(body.email).trim().slice(0, 120);
+      }
       if (body.password) {
         const pwErr = validatePasswordStrength(body.password);
         if (pwErr) {
