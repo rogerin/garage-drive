@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex" />
+  <title>Entrar — Garage Drive</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/login.css" />
+</head>
+<body>
+  <div class="auth-shell">
+    <!-- LADO ESQUERDO: animação da marca -->
+    <section class="auth-visual" aria-hidden="true">
+      <canvas id="auth-canvas"></canvas>
+      <div class="auth-visual-glow"></div>
+
+      <div class="auth-visual-content">
+        <img src="/assets/logo-dark" alt="" class="auth-logo" onerror="this.style.display='none'" />
+
+        <div class="auth-float-stack">
+          <div class="float-card fc-1">
+            <span class="fc-icon fc-video">▶</span>
+            <div><strong>campanha-final.mp4</strong><small>Aprovado • 2,4 GB</small></div>
+            <span class="fc-badge ok">✓</span>
+          </div>
+          <div class="float-card fc-2">
+            <span class="fc-icon fc-folder">▤</span>
+            <div><strong>Pasta compartilhada</strong><small>3 pessoas com acesso</small></div>
+          </div>
+          <div class="float-card fc-3">
+            <span class="fc-icon fc-upload">↑</span>
+            <div><strong>Enviando 12 arquivos</strong><small><span class="fc-bar"><span></span></span></small></div>
+          </div>
+        </div>
+
+        <div class="auth-visual-copy">
+          <span class="auth-kicker" id="auth-kicker">S3 • GARAGE</span>
+          <h1>Seus arquivos, seu espaço.<br /><span class="grad-text">Do seu jeito.</span></h1>
+          <p>Cada pessoa com o próprio ambiente de trabalho, pastas compartilhadas quando fizer sentido e entrega por link em um clique.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- LADO DIREITO: formulário -->
+    <main class="auth-panel">
+      <div class="auth-card">
+        <div class="auth-mobile-brand">
+          <span class="auth-dual-bar"><span></span><span></span></span>
+          <span id="auth-app-name-mobile">Garage Drive</span>
+        </div>
+
+        <div class="auth-tabs" role="tablist" aria-label="Acesso">
+          <button id="tab-login" class="auth-tab active" role="tab" aria-selected="true" aria-controls="form-login" type="button">Entrar</button>
+          <button id="tab-signup" class="auth-tab" role="tab" aria-selected="false" aria-controls="form-signup" type="button">Criar conta</button>
+          <span class="auth-tab-indicator" aria-hidden="true"></span>
+        </div>
+
+        <!-- LOGIN -->
+        <form id="form-login" class="auth-form" role="tabpanel" aria-labelledby="tab-login" novalidate>
+          <header class="auth-head">
+            <h2>Bem-vindo de volta</h2>
+            <p>Entre para acessar o <span class="app-name">Garage Drive</span>.</p>
+          </header>
+
+          <div class="field">
+            <label for="login-username">Usuário</label>
+            <input id="login-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+          </div>
+          <div class="field">
+            <label for="login-password">Senha</label>
+            <div class="pw-wrap">
+              <input id="login-password" name="password" type="password" autocomplete="current-password" required />
+              <button class="pw-toggle" type="button" data-toggle-pw="login-password" aria-label="Mostrar senha">Mostrar</button>
+            </div>
+          </div>
+
+          <div id="login-alert" class="auth-alert hidden" role="alert"></div>
+
+          <button id="btn-login" class="btn-auth" type="submit">
+            <span class="btn-label">Entrar</span>
+            <span class="btn-spinner" aria-hidden="true"></span>
+          </button>
+
+          <p class="auth-switch">Ainda não tem acesso? <button type="button" class="link-btn" data-go="signup">Criar uma conta</button></p>
+        </form>
+
+        <!-- CADASTRO -->
+        <form id="form-signup" class="auth-form hidden" role="tabpanel" aria-labelledby="tab-signup" novalidate>
+          <header class="auth-head">
+            <h2>Criar sua conta</h2>
+            <p id="signup-subtitle">Você ganha um espaço pessoal só seu. O administrador aprova o acesso.</p>
+          </header>
+
+          <div class="field">
+            <label for="signup-name">Nome</label>
+            <input id="signup-name" name="name" type="text" autocomplete="name" maxlength="80" required />
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="signup-username">Usuário</label>
+              <input id="signup-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" pattern="[a-z0-9][a-z0-9._\-]{2,31}" maxlength="32" required />
+              <small class="field-hint">minúsculas, números, . _ -</small>
+            </div>
+            <div class="field">
+              <label for="signup-email">E-mail <span class="optional">(opcional)</span></label>
+              <input id="signup-email" name="email" type="email" autocomplete="email" maxlength="120" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="signup-password">Senha</label>
+            <div class="pw-wrap">
+              <input id="signup-password" name="password" type="password" autocomplete="new-password" minlength="8" required />
+              <button class="pw-toggle" type="button" data-toggle-pw="signup-password" aria-label="Mostrar senha">Mostrar</button>
+            </div>
+            <div class="pw-meter" aria-hidden="true"><span id="pw-meter-fill"></span></div>
+            <small id="pw-meter-label" class="field-hint">Mínimo de 8 caracteres</small>
+          </div>
+
+          <div id="signup-alert" class="auth-alert hidden" role="alert"></div>
+
+          <button id="btn-signup" class="btn-auth" type="submit">
+            <span class="btn-label">Criar conta</span>
+            <span class="btn-spinner" aria-hidden="true"></span>
+          </button>
+
+          <p class="auth-switch">Já tem conta? <button type="button" class="link-btn" data-go="login">Entrar</button></p>
+        </form>
+
+        <!-- SUCESSO DO CADASTRO (aguardando aprovação) -->
+        <div id="signup-done" class="auth-form auth-done hidden" role="status">
+          <div class="done-icon" aria-hidden="true">✓</div>
+          <h2>Cadastro enviado</h2>
+          <p>Seu acesso foi solicitado. Assim que o administrador aprovar, é só voltar aqui e entrar com seu usuário e senha.</p>
+          <button type="button" class="btn-auth ghost" data-go="login">Voltar para o login</button>
+        </div>
+
+        <p class="auth-foot">Conexão protegida • Sessão de 30 dias neste navegador</p>
+      </div>
+    </main>
+  </div>
+
+  <script type="module" src="/js/login.js"></script>
+</body>
+</html>

@@ -15,7 +15,7 @@ Quero instalar do zero no meu servidor Ubuntu/Debian o **Garage S3** + o painel 
 ### Regras de segurança obrigatórias
 - Nunca salvar chaves S3 ou senhas em repositórios Git nem no frontend HTML/JS.
 - Todos os arquivos `.env` e segredos devem ficar fora do código (`/etc/garage/` e `/etc/garage-drive/`) com permissão `chmod 600`.
-- O painel web só pode ficar acessível na internet protegido por autenticação (`auth_basic` no Nginx ou `DRIVE_AUTH_USER`/`DRIVE_AUTH_PASS`).
+- O painel web usa o login próprio do Garage Drive (tela `/login`): defina `DRIVE_ADMIN_USER`/`DRIVE_ADMIN_PASS` antes do 1º start e remova `DRIVE_ADMIN_PASS` do `.env` depois que o admin for criado. Não use `auth_basic` no Nginx.
 
 ### Execução passo a passo
 1. **Dependências:** verifique/instale `curl`, `openssl`, `git`, `ffmpeg`, `nginx`, `apache2-utils` e `Node.js 22+`.
@@ -36,12 +36,12 @@ Quero instalar do zero no meu servidor Ubuntu/Debian o **Garage S3** + o painel 
      - `DRIVE_HOST=127.0.0.1`, `DRIVE_PORT=3912`
      - `DRIVE_THUMB_CACHE_DIR=/var/cache/garage-drive-thumbs`
    - Crie `/var/cache/garage-drive-thumbs` (dono `garage:garage`), instale `/opt/garage-drive/deploy/garage-drive.service` em `/etc/systemd/system/`, ative com `systemctl enable --now garage-drive` e valide `curl -fsS http://127.0.0.1:3912/api/health`.
-5. **Nginx + Basic Auth + Cloudflare Tunnel:**
-   - Crie `/etc/nginx/htpasswd_drive` (usuário + senha forte gerada) com `chmod 640` e grupo `www-data` (ou reutilize o htpasswd já usado no Garage Web UI).
+5. **Nginx + Cloudflare Tunnel:**
+   - Gere uma senha forte para o admin, grave em `DRIVE_ADMIN_PASS` e confirme no log do serviço que o administrador foi criado.
    - Instale `/opt/garage-drive/deploy/nginx-drive.conf` em `/etc/nginx/sites-available/garage-drive` apontando para `127.0.0.1:3912`, com `server_name drive.SEU-DOMINIO.com`, `client_max_body_size 0`, `proxy_request_buffering off` e `proxy_buffering off`, ative o symlink e valide `sudo nginx -t && sudo systemctl reload nginx`.
    - Adicione a rota `drive.SEU-DOMINIO.com -> http://127.0.0.1:3913` (e `s3.SEU-DOMINIO.com -> http://127.0.0.1:3900` se necessário) no `/etc/cloudflared/config.yml`, crie o DNS com `sudo cloudflared tunnel route dns <TUNNEL_ID> drive.SEU-DOMINIO.com` e reinicie `cloudflared`.
 6. **Validação final obrigatória:**
    - Confirme `https://drive.SEU-DOMINIO.com` sem credenciais retorna `401`.
    - Confirme com credenciais que `/api/overview` lista os buckets, faça upload de um arquivo de teste, valide o download por link pré-assinado 24h e remova o arquivo de teste.
-   - Me entregue o resumo com URL, usuário/senha do painel (ou onde está salvo) e status de `garage`, `garage-drive`, `nginx` e `cloudflared`.
+   - Me entregue o resumo com URL, usuário/senha do administrador (ou onde está salvo) e status de `garage`, `garage-drive`, `nginx` e `cloudflared`.
 ```

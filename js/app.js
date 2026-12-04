@@ -9,6 +9,17 @@
 
 import {
   addFileReviewCommentApi,
+  changeOwnPassword,
+  createGrant,
+  createUserAdmin,
+  deleteUserAdmin,
+  fetchAdminUsers,
+  fetchGrants,
+  fetchMe,
+  fetchUserDirectory,
+  logout,
+  revokeGrant,
+  updateUserAdmin,
   bulkDeleteObjects,
   bulkMoveObjects,
   bulkPresignObjects,
@@ -51,9 +62,10 @@ import {
 } from './ui.js';
 import { maybeAutoStartTour, startGuidedTour } from './tour.js';
 
-const STORAGE_FAV_KEY = 'garage-drive:favorites';
+// Favoritos e árvore expandida ficam por usuário (ajustados em scopeStorageToUser após o login)
+let STORAGE_FAV_KEY = 'garage-drive:favorites';
 const STORAGE_VIEW_KEY = 'garage-drive:view-mode';
-const STORAGE_TREE_KEY = 'garage-drive:expanded-tree';
+let STORAGE_TREE_KEY = 'garage-drive:expanded-tree';
 const REVIEWER_NAME_KEY = 'garage-drive:reviewer-name';
 const UPLOAD_CONCURRENCY = 2;
 
@@ -89,7 +101,26 @@ function saveFavorites(set) {
   }
 }
 
+function scopeStorageToUser(username) {
+  const legacyFav = STORAGE_FAV_KEY;
+  const legacyTree = STORAGE_TREE_KEY;
+  STORAGE_FAV_KEY = `garage-drive:${username}:favorites`;
+  STORAGE_TREE_KEY = `garage-drive:${username}:expanded-tree`;
+  try {
+    // Migra os favoritos do admin da versão anterior (antes do login por usuário)
+    if (state.me?.role === 'admin' && !localStorage.getItem(STORAGE_FAV_KEY) && localStorage.getItem(legacyFav)) {
+      localStorage.setItem(STORAGE_FAV_KEY, localStorage.getItem(legacyFav));
+      localStorage.setItem(STORAGE_TREE_KEY, localStorage.getItem(legacyTree) || '[]');
+    }
+  } catch {
+    // ignore
+  }
+  state.favorites = loadFavorites();
+  state.expandedTreeNodes = loadExpandedTree();
+}
+
 const state = {
+  me: null,
   overview: null,
   shares: [],
   nav: {
@@ -546,6 +577,9 @@ function getDefaultUploadTarget() {
       return { bucket: preferredBucket, prefix };
     }
   }
+  if (!isAdminUser() && getHome()) {
+    return { bucket: getHome().bucket, prefix: getHome().prefix };
+  }
   const preferred =
     state.overview?.buckets.find((b) => b.name === 'mac-backups')?.name ||
     state.overview?.buckets[0]?.name ||
@@ -594,9 +628,198 @@ function selectAllVisible() {
 // ---------------------------------------------------------------------------
 // 4. Renderização Principal
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// 3B. Conta, Meu Espaço e permissões no cliente (o servidor sempre revalida)
+// ---------------------------------------------------------------------------
+function isAdminUser() {
+  return state.me?.role === 'admin';
+}
+
+function getHome() {
+  return state.overview?.workspace?.home || state.me?.home || null;
+}
+
+function getInitials(name) {
+  const parts = String(name || '?').trim().split(/\s+/).filter(Boolean);
+  const letters = parts.length > 1 ? parts[0][0] + parts[parts.length - 1][0] : (parts[0] || '?').slice(0, 2);
+  return letters.toUpperCase();
+}
+
+function findGrantForLocation(bucket, prefix) {
+  const shared = state.overview?.workspace?.sharedWithMe || [];
+  return shared
+    .filter((g) => g.bucket === bucket && String(prefix || '').startsWith(g.prefix))
+    .sort((a, b) => b.prefix.length - a.prefix.length)[0] || null;
+}
+
+// Nome amigável de uma pasta recebida ("Espaço de Fulano" quando é o espaço pessoal inteiro)
+function grantLabel(g) {
+  const home = getHome();
+  const segs = g.prefix.split('/').filter(Boolean);
+  if (home && g.bucket === home.bucket && segs.length === 1) return `Espaço de ${String(g.ownerName).split(' ')[0]}`;
+  return segs.pop() || g.bucket;
+}
+
+function isInHome(bucket, prefix) {
+  const home = getHome();
+  return Boolean(home && bucket === home.bucket && String(prefix || '').startsWith(home.prefix));
+}
+
+function canWriteLocation(bucket, prefix) {
+  if (isAdminUser()) return true;
+  if (isInHome(bucket, prefix)) return true;
+  return findGrantForLocation(bucket, prefix)?.permission === 'write';
+}
+
+function canShareWithPeople(bucket, prefix) {
+  if (!state.me) return false;
+  if (isAdminUser()) return true;
+  return isInHome(bucket, prefix);
+}
+
+function goHome() {
+  const home = getHome();
+  if (home) navigateTo({ mode: 'bucket', bucket: home.bucket, prefix: home.prefix });
+}
+
+function renderUserChip() {
+  if (!state.me) return;
+  document.body.classList.toggle('is-admin', isAdminUser());
+  document.getElementById('user-avatar').textContent = getInitials(state.me.name);
+  document.getElementById('user-name').textContent = state.me.name;
+  document.getElementById('user-role').textContent = isAdminUser() ? `Administrador • @${state.me.username}` : `@${state.me.username}`;
+}
+
+function renderWorkspaceNav() {
+  const ws = state.overview?.workspace;
+  const list = document.getElementById('sidebar-shared-with-me');
+  if (!ws || !list) return;
+  const inHomeNow = state.nav.mode === 'bucket' && isInHome(state.nav.bucket, state.nav.prefix);
+  document.getElementById('nav-my-space').classList.toggle('active', inHomeNow);
+
+  const shared = ws.sharedWithMe || [];
+  if (shared.length === 0) {
+    list.innerHTML = `<div class="nav-empty-hint">Nada compartilhado com você ainda.</div>`;
+    return;
+  }
+  list.innerHTML = shared
+    .map((g) => {
+      const label = grantLabel(g);
+      const active = state.nav.mode === 'bucket' && state.nav.bucket === g.bucket && (state.nav.prefix || '').startsWith(g.prefix);
+      return `
+        <button class="nav-item${active ? ' active' : ''}" data-open-folder-bucket="${escapeHtml(g.bucket)}" data-open-folder-prefix="${escapeHtml(g.prefix)}" type="button" title="${escapeHtml(label)} • de ${escapeHtml(g.ownerName)} (${g.permission === 'write' ? 'pode editar' : 'somente leitura'})">
+          <span class="nav-icon" aria-hidden="true">${folderIconSvg(15)}</span>
+          <span class="nav-text">${escapeHtml(label)}</span>
+          <span class="nav-owner">${escapeHtml(String(g.ownerName).split(' ')[0])}</span>
+        </button>
+      `;
+    })
+    .join('');
+}
+
+function renderPersonalHome() {
+  const home = getHome();
+  const ws = state.overview.workspace || {};
+  const homeObjects = state.overview.objects.filter((o) => o.bucket === home.bucket);
+  const { folders, directFiles } = splitIntoVirtualFolders(home.bucket, home.prefix, homeObjects);
+  const mineBytes = homeObjects.filter((o) => o.key.startsWith(home.prefix)).reduce((a, o) => a + o.size, 0);
+  const shared = ws.sharedWithMe || [];
+  const sharedFolders = shared.map((g) => {
+    const objs = state.overview.objects.filter((o) => o.bucket === g.bucket && o.key.startsWith(g.prefix));
+    return {
+      bucket: g.bucket,
+      prefix: g.prefix,
+      name: grantLabel(g),
+      count: objs.length,
+      bytes: objs.reduce((a, o) => a + o.size, 0),
+    };
+  });
+  const recent = state.overview.objects.slice(0, 10);
+  state.currentVisibleFiles = applyFiltersAndSort(directFiles);
+  const firstName = String(state.me.name || '').split(' ')[0];
+
+  return `
+    <div class="page-header">
+      <div class="page-title-block">
+        <h1>Olá, ${escapeHtml(firstName)}</h1>
+        <p class="page-subtitle">Este é o seu espaço pessoal. Só você vê o que está aqui, a não ser que compartilhe uma pasta.</p>
+        <div class="brand-dual-bar" aria-hidden="true"><span></span><span></span></div>
+      </div>
+      <div class="page-actions">
+        <button class="btn-secondary" id="btn-open-new-folder" type="button">+ Nova Pasta</button>
+        <button class="btn-primary-navy" id="btn-hero-upload" type="button">+ Enviar Arquivos</button>
+      </div>
+    </div>
+
+    <section class="kpi-grid" aria-label="Resumo do seu espaço">
+      <div class="kpi-card">
+        <div class="kpi-label">Meu Espaço</div>
+        <div class="kpi-value">${formatBytes(mineBytes)}</div>
+        <div class="kpi-meta">${formatNumber(homeObjects.filter((o) => o.key.startsWith(home.prefix)).length)} arquivos</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Compartilhados comigo</div>
+        <div class="kpi-value">${formatNumber(shared.length)}</div>
+        <div class="kpi-meta">pastas de outras pessoas</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Que compartilhei</div>
+        <div class="kpi-value">${formatNumber((ws.sharedByMe || []).length)}</div>
+        <div class="kpi-meta">acessos concedidos</div>
+      </div>
+    </section>
+
+    <section class="section-block">
+      <div class="section-heading">
+        <div class="section-heading-left">
+          <span class="section-num">01</span>
+          <h2>Minhas Pastas</h2>
+        </div>
+        <button class="text-btn" data-open-home type="button">Abrir meu espaço →</button>
+      </div>
+      ${
+        folders.length || directFiles.length
+          ? `${renderFoldersSection(folders, canShareWithPeople)}${directFiles.length ? renderFilesCollection(state.currentVisibleFiles, state) : ''}`
+          : `<div class="empty-state"><h3>Seu espaço está vazio</h3><p>Crie uma pasta ou arraste arquivos para cá para começar.</p></div>`
+      }
+    </section>
+
+    <section class="section-block">
+      <div class="section-heading">
+        <div class="section-heading-left">
+          <span class="section-num">02</span>
+          <h2>Compartilhados comigo</h2>
+        </div>
+        <span class="section-sub">Pastas que outras pessoas abriram para você</span>
+      </div>
+      ${
+        sharedFolders.length
+          ? renderFoldersSection(sharedFolders)
+          : `<p class="section-sub">Quando alguém compartilhar uma pasta com você, ela aparece aqui e na barra lateral.</p>`
+      }
+    </section>
+
+    ${
+      recent.length
+        ? `<section class="section-block">
+      <div class="section-heading">
+        <div class="section-heading-left">
+          <span class="section-num">03</span>
+          <h2>Recentes</h2>
+        </div>
+        <button class="text-btn" data-nav="recent" type="button">Ver todos os recentes →</button>
+      </div>
+      ${renderFilesCollection(recent, state)}
+    </section>`
+        : ''
+    }
+  `;
+}
+
 function renderAll() {
   if (!state.overview) return;
   renderSidebar(state, el);
+  renderWorkspaceNav();
   renderBulkBar();
 
   el.btnViewGrid.classList.toggle('active', state.viewMode === 'grid');
@@ -620,6 +843,10 @@ function renderAll() {
   }
 
   if (state.nav.mode === 'overview' && !hasGlobalFilter) {
+    if (!isAdminUser() && getHome()) {
+      el.workspace.innerHTML = renderPersonalHome();
+      return;
+    }
     state.currentVisibleFiles = state.overview.objects.slice(0, 12);
     el.workspace.innerHTML = renderOverview(state);
     return;
@@ -766,14 +993,26 @@ function renderAll() {
     const bucketMeta = state.overview.buckets.find((b) => b.name === bucketName);
     const bucketObjects = state.overview.objects.filter((o) => o.bucket === bucketName);
 
+    // Dentro do espaço pessoal ou de uma pasta recebida, a trilha começa na raiz acessível
+    const home = getHome();
+    const grantHere = !isAdminUser() ? findGrantForLocation(bucketName, prefix) : null;
+    let crumbRootPrefix = '';
+    let crumbRootLabel = bucketName;
+    if (isInHome(bucketName, prefix)) {
+      crumbRootPrefix = home.prefix;
+      crumbRootLabel = 'Minhas Pastas';
+    } else if (grantHere) {
+      crumbRootPrefix = grantHere.prefix;
+      crumbRootLabel = grantLabel(grantHere);
+    }
     const crumbs = [
       `<button class="crumb-btn" data-nav="overview" type="button">Meu Drive</button>`,
       `<span class="crumb-sep">›</span>`,
-      `<button class="crumb-btn${prefix === '' ? ' current' : ''}" data-open-folder-bucket="${escapeHtml(bucketName)}" data-open-folder-prefix="" type="button">${escapeHtml(bucketName)}</button>`,
+      `<button class="crumb-btn${prefix === crumbRootPrefix ? ' current' : ''}" data-open-folder-bucket="${escapeHtml(bucketName)}" data-open-folder-prefix="${escapeHtml(crumbRootPrefix)}" type="button">${escapeHtml(crumbRootLabel)}</button>`,
     ];
-    if (prefix) {
-      const segs = prefix.split('/').filter(Boolean);
-      let acc = '';
+    if (prefix && prefix !== crumbRootPrefix) {
+      const segs = prefix.slice(crumbRootPrefix.length).split('/').filter(Boolean);
+      let acc = crumbRootPrefix;
       segs.forEach((seg, idx) => {
         acc += `${seg}/`;
         const isLast = idx === segs.length - 1;
@@ -785,8 +1024,18 @@ function renderAll() {
     }
 
     const s3PrefixUri = `s3://${bucketName}/${prefix}`;
-    const folderLabel = prefix ? prefix.split('/').filter(Boolean).pop() : bucketName;
+    const folderLabel = prefix === crumbRootPrefix ? crumbRootLabel : prefix ? prefix.split('/').filter(Boolean).pop() : bucketName;
+    const writable = canWriteLocation(bucketName, prefix);
+    const shareablePeople = canShareWithPeople(bucketName, prefix) && (isAdminUser() || prefix !== '');
+    const grantBanner = grantHere
+      ? `<div class="home-banner">Pasta compartilhada por <strong>${escapeHtml(grantHere.ownerName)}</strong> • ${grantHere.permission === 'write' ? 'você pode editar e enviar arquivos' : 'somente leitura'}</div>`
+      : '';
     const actionsHtml = `
+      ${
+        shareablePeople
+          ? `<button class="btn-secondary" data-share-user-bucket="${escapeHtml(bucketName)}" data-share-user-prefix="${escapeHtml(prefix)}" data-share-user-name="${escapeHtml(folderLabel)}" type="button" title="Dar acesso a esta pasta para outras pessoas do Drive">Compartilhar com pessoas</button>`
+          : ''
+      }
       <button class="btn-secondary" id="btn-briefing-current-folder" type="button" title="Gerar prompt de ajustes pendentes desta pasta">Briefing IA</button>
       <a class="btn-secondary" href="${escapeHtml(getFolderZipUrl(bucketName, prefix))}" style="text-decoration:none">Baixar .zip</a>
       <button
@@ -798,9 +1047,9 @@ function renderAll() {
       >
         Compartilhar (/s/)
       </button>
-      <button class="btn-secondary" data-copy-text="${escapeHtml(s3PrefixUri)}" data-copy-label="URI S3 da pasta" type="button">URI S3</button>
-      <button class="btn-secondary" id="btn-open-new-folder" type="button">+ Nova Pasta</button>
-      <button class="btn-primary-navy" id="btn-hero-upload" type="button">+ Enviar Aqui</button>
+      ${isAdminUser() ? `<button class="btn-secondary" data-copy-text="${escapeHtml(s3PrefixUri)}" data-copy-label="URI S3 da pasta" type="button">URI S3</button>` : ''}
+      ${writable ? `<button class="btn-secondary" id="btn-open-new-folder" type="button">+ Nova Pasta</button>` : ''}
+      ${writable ? `<button class="btn-primary-navy" id="btn-hero-upload" type="button">+ Enviar Aqui</button>` : ''}
     `;
 
     if (hasGlobalFilter) {
@@ -836,7 +1085,8 @@ function renderAll() {
         breadcrumbsHtml: crumbs.join(''),
         actionsHtml,
       })}
-      ${renderFoldersSection(folders)}
+      ${grantBanner}
+      ${renderFoldersSection(folders, canShareWithPeople)}
       ${sortedDirect.length > 0 || folders.length === 0 ? renderFilesCollection(sortedDirect, state) : ''}
     `;
   }
@@ -1285,7 +1535,7 @@ function buildPaletteCandidates(query) {
     { kind: 'action', title: 'Gerenciar Links Compartilhados (/s/)', sub: 'Ver acessos e revogar links', run: () => openSharesTab() },
     { kind: 'action', title: 'Ir para Meu Drive (Visão Geral)', sub: 'Painel inicial', run: () => navigateTo({ mode: 'overview' }) },
     { kind: 'action', title: 'Ir para Favoritos', sub: 'Arquivos com estrela', run: () => navigateTo({ mode: 'favorites' }) },
-    { kind: 'action', title: 'Criar Novo Bucket S3', sub: 'Garage S3', run: () => openModal('modal-bucket') },
+    ...(isAdminUser() ? [{ kind: 'action', title: 'Criar Novo Bucket S3', sub: 'Garage S3', run: () => openModal('modal-bucket') }] : []),
     { kind: 'action', title: 'Sincronizar / Atualizar S3', sub: 'Recarregar inventário', run: () => loadOverview(true) },
   ];
 
@@ -2337,10 +2587,391 @@ function bindEvents() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// 9. Conta, Usuários e Compartilhamento interno de pastas
+// ---------------------------------------------------------------------------
+const shareUserState = { bucket: null, prefix: '', name: '', people: [], selected: new Set() };
+
+function renderPeoplePicker() {
+  const q = (document.getElementById('share-user-search').value || '').trim().toLowerCase();
+  const already = new Set(
+    (state.overview?.workspace?.sharedByMe || [])
+      .filter((g) => g.bucket === shareUserState.bucket && g.prefix === shareUserState.prefix)
+      .map((g) => g.grantee)
+  );
+  const people = shareUserState.people.filter(
+    (u) => !q || u.name.toLowerCase().includes(q) || u.username.includes(q)
+  );
+  const list = document.getElementById('share-user-list');
+  if (shareUserState.people.length === 0) {
+    list.innerHTML = `<div class="people-empty">Ainda não há outras pessoas ativas no Drive.${isAdminUser() ? ' Adicione usuários em “Gerenciar usuários”.' : ''}</div>`;
+    return;
+  }
+  list.innerHTML = people.length
+    ? people
+        .map(
+          (u) => `
+        <label class="people-row">
+          <input type="checkbox" value="${escapeHtml(u.username)}" ${shareUserState.selected.has(u.username) ? 'checked' : ''} />
+          <span class="user-avatar" aria-hidden="true">${escapeHtml(getInitials(u.name))}</span>
+          <span>
+            <span class="people-name">${escapeHtml(u.name)}</span>
+            <span class="people-handle">@${escapeHtml(u.username)}${already.has(u.username) ? ' • já tem acesso' : ''}</span>
+          </span>
+        </label>`
+        )
+        .join('')
+    : `<div class="people-empty">Ninguém encontrado para “${escapeHtml(q)}”.</div>`;
+}
+
+async function renderCurrentGrantsInShareModal() {
+  const box = document.getElementById('share-user-current');
+  try {
+    const { grants } = await fetchGrants();
+    const here = grants.filter((g) => g.bucket === shareUserState.bucket && g.prefix === shareUserState.prefix);
+    box.innerHTML = here.length
+      ? `<span class="field-label">Quem já tem acesso</span>${here.map(renderGrantRow).join('')}`
+      : '';
+  } catch {
+    box.innerHTML = '';
+  }
+}
+
+function renderGrantRow(g, { showFolder = false, showOwner = false } = {}) {
+  const folderName = g.prefix.replace(/\/+$/, '').split('/').pop() || g.bucket;
+  const title = showFolder ? folderName : g.granteeName;
+  const subParts = [];
+  if (showFolder) subParts.push(`com ${g.granteeName} (@${g.grantee})`);
+  else subParts.push(`@${g.grantee}`);
+  if (showOwner) subParts.push(`por ${g.ownerName}`);
+  if (showFolder) subParts.push(`s3://${g.bucket}/${g.prefix}`);
+  return `
+    <div class="grant-row">
+      <div class="grant-row-main">
+        <div class="grant-row-title">${escapeHtml(title)}</div>
+        <div class="grant-row-sub">${escapeHtml(subParts.join(' • '))}</div>
+      </div>
+      <span class="perm-pill${g.permission === 'write' ? ' write' : ''}">${g.permission === 'write' ? 'Pode editar' : 'Somente leitura'}</span>
+      <button class="btn-link-danger" data-revoke-grant="${escapeHtml(g.id)}" type="button">Remover</button>
+    </div>
+  `;
+}
+
+async function openShareUserModal(bucket, prefix, name) {
+  shareUserState.bucket = bucket;
+  shareUserState.prefix = prefix || '';
+  shareUserState.name = name;
+  shareUserState.selected = new Set();
+  document.getElementById('share-user-search').value = '';
+  document.getElementById('share-user-target').innerHTML = `Pasta <strong>${escapeHtml(name)}</strong>. As pessoas escolhidas veem esta pasta em “Compartilhados comigo”, cada uma no próprio ambiente.`;
+  document.querySelector('input[name="share-user-permission"][value="read"]').checked = true;
+  document.getElementById('share-user-list').innerHTML = `<div class="people-empty">Carregando pessoas…</div>`;
+  document.getElementById('share-user-current').innerHTML = '';
+  openModal('modal-share-user');
+  try {
+    const { users } = await fetchUserDirectory();
+    shareUserState.people = users;
+  } catch (err) {
+    shareUserState.people = [];
+    toast(err.message, 'error');
+  }
+  renderPeoplePicker();
+  renderCurrentGrantsInShareModal();
+  document.getElementById('share-user-search').focus();
+}
+
+async function openMyGrantsModal() {
+  const body = document.getElementById('my-grants-body');
+  body.innerHTML = `<p class="modal-hint">Carregando…</p>`;
+  openModal('modal-my-grants');
+  try {
+    const { grants } = await fetchGrants();
+    const mine = grants.filter((g) => g.owner === state.me.username);
+    const received = grants.filter((g) => g.grantee === state.me.username);
+    const others = isAdminUser() ? grants.filter((g) => g.owner !== state.me.username && g.grantee !== state.me.username) : [];
+    const block = (title, list, opts) =>
+      list.length ? `<h3 class="grant-section-title">${title}</h3><div class="share-current">${list.map((g) => renderGrantRow(g, opts)).join('')}</div>` : '';
+    body.innerHTML =
+      block('Pastas que você compartilhou', mine, { showFolder: true }) +
+      block('Compartilhadas com você (remover = sair da pasta)', received, { showFolder: true, showOwner: true }) +
+      block('Outros compartilhamentos (visão do administrador)', others, { showFolder: true, showOwner: true }) ||
+      `<div class="empty-state"><h3>Nenhuma pasta compartilhada</h3><p>Abra uma pasta do seu espaço e use “Compartilhar com pessoas”.</p></div>`;
+  } catch (err) {
+    body.innerHTML = `<p class="modal-hint">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function generatePassword() {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+}
+
+async function refreshPendingBadge() {
+  if (!isAdminUser()) return;
+  try {
+    const res = await fetchAdminUsers();
+    const pending = res.users.filter((u) => u.status === 'pending').length;
+    const badge = document.getElementById('pending-users-badge');
+    badge.textContent = String(pending);
+    badge.classList.toggle('hidden', pending === 0);
+    return res;
+  } catch {
+    return null;
+  }
+}
+
+async function renderUsersPanel() {
+  const table = document.getElementById('users-table');
+  const res = await refreshPendingBadge();
+  if (!res) {
+    table.innerHTML = `<p class="modal-hint">Não foi possível carregar os usuários.</p>`;
+    return;
+  }
+  const { users, signupMode } = res;
+  const modeText = {
+    approval: 'Cadastro público ligado: novas contas ficam pendentes até você aprovar aqui.',
+    open: 'Cadastro público aberto: qualquer pessoa com o link cria conta já ativa.',
+    closed: 'Cadastro público desligado: só você adiciona pessoas por aqui.',
+  };
+  document.getElementById('users-signup-hint').textContent = `${modeText[signupMode] || ''} (ajuste em DRIVE_SIGNUP_MODE)`;
+  const statusLabel = { active: 'Ativo', pending: 'Aguardando aprovação', disabled: 'Desativado' };
+  table.innerHTML = users
+    .map((u) => {
+      const isSelf = u.username === state.me.username;
+      const actions = [];
+      if (u.status === 'pending') {
+        actions.push(`<button class="btn-primary-navy" data-user-action="approve" data-username="${escapeHtml(u.username)}" type="button">Aprovar</button>`);
+        actions.push(`<button class="btn-secondary" data-user-action="delete" data-username="${escapeHtml(u.username)}" type="button">Recusar</button>`);
+      } else if (!isSelf) {
+        actions.push(
+          u.status === 'active'
+            ? `<button class="btn-secondary" data-user-action="disable" data-username="${escapeHtml(u.username)}" type="button">Desativar</button>`
+            : `<button class="btn-secondary" data-user-action="approve" data-username="${escapeHtml(u.username)}" type="button">Reativar</button>`
+        );
+        actions.push(
+          `<button class="btn-secondary" data-user-action="${u.role === 'admin' ? 'demote' : 'promote'}" data-username="${escapeHtml(u.username)}" type="button">${u.role === 'admin' ? 'Tirar admin' : 'Tornar admin'}</button>`
+        );
+        actions.push(`<button class="btn-secondary" data-user-action="reset" data-username="${escapeHtml(u.username)}" type="button">Nova senha</button>`);
+        actions.push(`<button class="btn-link-danger" data-user-action="delete" data-username="${escapeHtml(u.username)}" type="button">Excluir</button>`);
+      }
+      return `
+        <div class="user-row${u.status === 'pending' ? ' pending' : ''}">
+          <div class="user-row-id">
+            <span class="user-avatar" aria-hidden="true">${escapeHtml(getInitials(u.name))}</span>
+            <div style="min-width:0">
+              <div class="grant-row-title">${escapeHtml(u.name)}${isSelf ? ' (você)' : ''}</div>
+              <div class="grant-row-sub">@${escapeHtml(u.username)}${u.email ? ` • ${escapeHtml(u.email)}` : ''} • ${u.role === 'admin' ? 'Administrador' : 'Usuário'}${u.lastLoginAt ? ` • último acesso ${new Date(u.lastLoginAt).toLocaleDateString('pt-BR')}` : ''}</div>
+            </div>
+          </div>
+          <span class="status-tag ${escapeHtml(u.status)}">${statusLabel[u.status] || u.status}</span>
+          <div class="user-row-actions">${actions.join('')}</div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function bindAccountEvents() {
+  const menuBtn = document.getElementById('btn-user-menu');
+  const menu = document.getElementById('user-menu');
+  const closeMenu = () => {
+    menu.classList.add('hidden');
+    menuBtn.setAttribute('aria-expanded', 'false');
+  };
+  menuBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const open = menu.classList.contains('hidden');
+    menu.classList.toggle('hidden', !open);
+    menuBtn.setAttribute('aria-expanded', String(open));
+    if (open) menu.querySelector('.user-menu-item:not(.hidden)')?.focus();
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#sidebar-user')) closeMenu();
+  });
+  menu.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeMenu();
+      menuBtn.focus();
+    }
+  });
+
+  document.getElementById('btn-logout').addEventListener('click', async () => {
+    await logout().catch(() => {});
+    window.location.href = '/login';
+  });
+  document.getElementById('btn-open-password').addEventListener('click', () => {
+    closeMenu();
+    document.getElementById('form-password').reset();
+    openModal('modal-password');
+    document.getElementById('pw-current').focus();
+  });
+  document.getElementById('btn-open-my-shares').addEventListener('click', () => {
+    closeMenu();
+    openMyGrantsModal();
+  });
+  document.getElementById('btn-open-users').addEventListener('click', () => {
+    closeMenu();
+    openModal('modal-users');
+    document.getElementById('users-table').innerHTML = `<p class="modal-hint">Carregando…</p>`;
+    renderUsersPanel();
+  });
+
+  document.getElementById('form-password').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await changeOwnPassword(document.getElementById('pw-current').value, document.getElementById('pw-new').value);
+      closeModal('modal-password');
+      toast('Senha alterada com sucesso.', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('btn-gen-password').addEventListener('click', () => {
+    document.getElementById('new-user-password').value = generatePassword();
+  });
+
+  document.getElementById('new-user-username').addEventListener('input', (e) => {
+    const cleaned = e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, '');
+    if (cleaned !== e.target.value) e.target.value = cleaned;
+  });
+
+  document.getElementById('form-new-user').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const username = document.getElementById('new-user-username').value.trim();
+    const password = document.getElementById('new-user-password').value;
+    try {
+      await createUserAdmin({
+        name: document.getElementById('new-user-name').value.trim(),
+        username,
+        email: document.getElementById('new-user-email').value.trim(),
+        password,
+        role: document.getElementById('new-user-admin').checked ? 'admin' : 'user',
+      });
+      await copyText(`Usuário: ${username}\nSenha: ${password}\nAcesso: ${window.location.origin}/login`, 'Dados de acesso');
+      toast(`Usuário @${username} criado. Os dados de acesso foram copiados.`, 'success');
+      document.getElementById('form-new-user').reset();
+      document.getElementById('new-user-details').open = false;
+      renderUsersPanel();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('users-table').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-user-action]');
+    if (!btn) return;
+    const { userAction, username } = btn.dataset;
+    try {
+      if (userAction === 'approve') await updateUserAdmin(username, { status: 'active' });
+      if (userAction === 'disable') await updateUserAdmin(username, { status: 'disabled' });
+      if (userAction === 'promote') await updateUserAdmin(username, { role: 'admin' });
+      if (userAction === 'demote') await updateUserAdmin(username, { role: 'user' });
+      if (userAction === 'reset') {
+        const password = generatePassword();
+        await updateUserAdmin(username, { password });
+        await copyText(`Usuário: ${username}\nNova senha: ${password}\nAcesso: ${window.location.origin}/login`, 'Nova senha');
+        toast(`Senha de @${username} redefinida e copiada.`, 'success');
+      }
+      if (userAction === 'delete') {
+        if (btn.dataset.confirming !== '1') {
+          btn.dataset.confirming = '1';
+          btn.textContent = 'Confirmar?';
+          setTimeout(() => {
+            btn.dataset.confirming = '';
+            btn.textContent = btn.closest('.user-row')?.classList.contains('pending') ? 'Recusar' : 'Excluir';
+          }, 4000);
+          return;
+        }
+        await deleteUserAdmin(username);
+        toast(`Acesso de @${username} removido. Os arquivos dele continuam no bucket.`, 'success');
+      }
+      if (userAction === 'approve') toast(`@${username} pode entrar no Drive agora.`, 'success');
+      await renderUsersPanel();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('share-user-search').addEventListener('input', renderPeoplePicker);
+  document.getElementById('share-user-list').addEventListener('change', (e) => {
+    if (e.target.type !== 'checkbox') return;
+    if (e.target.checked) shareUserState.selected.add(e.target.value);
+    else shareUserState.selected.delete(e.target.value);
+  });
+
+  document.getElementById('form-share-user').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (shareUserState.selected.size === 0) {
+      toast('Escolha ao menos uma pessoa.', 'error');
+      return;
+    }
+    const permission = document.querySelector('input[name="share-user-permission"]:checked')?.value || 'read';
+    try {
+      const res = await createGrant({
+        bucket: shareUserState.bucket,
+        prefix: shareUserState.prefix,
+        grantees: Array.from(shareUserState.selected),
+        permission,
+      });
+      closeModal('modal-share-user');
+      toast(`Pasta “${shareUserState.name}” compartilhada com ${res.grants.length} pessoa(s).`, 'success');
+      await loadOverview(false);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-open-home]')) {
+      e.preventDefault();
+      goHome();
+      return;
+    }
+
+    const shareUserBtn = e.target.closest('[data-share-user-bucket]');
+    if (shareUserBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openShareUserModal(shareUserBtn.dataset.shareUserBucket, shareUserBtn.dataset.shareUserPrefix, shareUserBtn.dataset.shareUserName);
+      return;
+    }
+
+    const revokeBtn = e.target.closest('[data-revoke-grant]');
+    if (revokeBtn) {
+      e.preventDefault();
+      try {
+        await revokeGrant(revokeBtn.dataset.revokeGrant);
+        toast('Acesso removido.', 'success');
+        if (!document.getElementById('modal-share-user').classList.contains('hidden')) renderCurrentGrantsInShareModal();
+        if (!document.getElementById('modal-my-grants').classList.contains('hidden')) openMyGrantsModal();
+        await loadOverview(false);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    }
+  }, true);
+}
+
+async function bootApp() {
+  try {
+    const { user } = await fetchMe();
+    state.me = user;
+  } catch {
+    return; // requestJson já redireciona para /login em caso de 401
+  }
+  scopeStorageToUser(state.me.username);
+  renderUserChip();
+  bindAccountEvents();
+  refreshPendingBadge();
+  await loadOverview(false);
+}
+
 if (window.location.protocol === 'file:') {
   el.offlineBanner.classList.remove('hidden');
 } else {
   applyStateFromHash();
   bindEvents();
-  loadOverview(false);
+  bootApp();
 }

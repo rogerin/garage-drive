@@ -127,8 +127,16 @@ const config = {
   dataDir,
   sharesFilePath: path.join(dataDir, 'shares.json'),
   reviewsFilePath: path.join(dataDir, 'reviews.json'),
-  authUser: getEnv('DRIVE_AUTH_USER', ''),
-  authPass: getEnv('DRIVE_AUTH_PASS', ''),
+  usersFilePath: path.join(dataDir, 'users.json'),
+  sessionsFilePath: path.join(dataDir, 'sessions.json'),
+  grantsFilePath: path.join(dataDir, 'grants.json'),
+  // Admin inicial (criado só no 1º boot; DRIVE_AUTH_* mantido como fallback de migração do Basic Auth)
+  adminUser: getEnv('DRIVE_ADMIN_USER', getEnv('DRIVE_AUTH_USER', '')),
+  adminPass: getEnv('DRIVE_ADMIN_PASS', getEnv('DRIVE_AUTH_PASS', '')),
+  adminName: getEnv('DRIVE_ADMIN_NAME', ''),
+  usersBucket: getEnv('DRIVE_USERS_BUCKET', 'drive-users'),
+  signupMode: getEnv('DRIVE_SIGNUP_MODE', 'approval'), // approval | open | closed
+  sessionDays: Number(getEnv('DRIVE_SESSION_DAYS', '30')),
 };
 
 const MULTIPART_PART_SIZE = 20 * 1024 * 1024; // 20 MB (seguro atrás do Cloudflare Free 100 MB)
@@ -183,45 +191,343 @@ function runFfmpeg(args, timeoutMs = 20_000) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Autenticação HTTP Basic embutida (opcional)
+// 2. Contas, Sessões e Permissões (login próprio, sem Basic Auth)
 // ---------------------------------------------------------------------------
-function safeEqual(a, b) {
-  const bufA = Buffer.from(String(a));
-  const bufB = Buffer.from(String(b));
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+const SESSION_COOKIE = 'gd_session';
+const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{2,31}$/;
+const LOGIN_MAX_FAILS = 8;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+function readJsonStore(filePath, field) {
+  try {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsed[field])) return parsed[field];
+    }
+  } catch (err) {
+    console.warn(`[Garage Drive] Erro ao ler ${path.basename(filePath)}:`, err.message);
+  }
+  return [];
 }
 
-function isPublicRoute(pathname) {
-  if (pathname === '/api/health') return true;
-  if (pathname === '/assets/logo-dark') return true;
-  if (pathname === '/css/styles.css' || pathname === '/js/format.js' || pathname === '/js/share.js') return true;
-  if (pathname.startsWith('/s/') && pathname.length > 3) return true;
-  if (pathname.startsWith('/api/public/shares/')) return true;
-  return false;
+function writeJsonStore(filePath, field, list) {
+  try {
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ [field]: list }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    console.error(`[Garage Drive] Falha ao persistir ${path.basename(filePath)}:`, err.message);
+  }
 }
 
-function checkBuiltInAuth(req, res, pathname) {
-  if (isPublicRoute(pathname)) return true;
-  if (!config.authUser || !config.authPass) return true;
-  const header = req.headers.authorization || '';
-  if (header.startsWith('Basic ')) {
-    const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
-    const sep = decoded.indexOf(':');
-    if (sep !== -1) {
-      const user = decoded.slice(0, sep);
-      const pass = decoded.slice(sep + 1);
-      if (safeEqual(user, config.authUser) && safeEqual(pass, config.authPass)) {
-        return true;
-      }
+let usersMemory = readJsonStore(config.usersFilePath, 'users');
+let sessionsMemory = readJsonStore(config.sessionsFilePath, 'sessions').filter((s) => Date.parse(s.expiresAt) > Date.now());
+let grantsMemory = readJsonStore(config.grantsFilePath, 'grants');
+const saveUsersStore = () => writeJsonStore(config.usersFilePath, 'users', usersMemory);
+const saveSessionsStore = () => writeJsonStore(config.sessionsFilePath, 'sessions', sessionsMemory);
+const saveGrantsStore = () => writeJsonStore(config.grantsFilePath, 'grants', grantsMemory);
+const loginFailures = new Map(); // ip|username -> { count, firstAt }
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(String(password), salt, 64);
+  return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+
+function verifyPassword(password, stored) {
+  const [algo, saltHex, hashHex] = String(stored || '').split('$');
+  if (algo !== 'scrypt' || !saltHex || !hashHex) return false;
+  const expected = Buffer.from(hashHex, 'hex');
+  const actual = crypto.scryptSync(String(password), Buffer.from(saltHex, 'hex'), expected.length);
+  return crypto.timingSafeEqual(expected, actual);
+}
+
+function validatePasswordStrength(password) {
+  const p = String(password || '');
+  if (p.length < 8) return 'A senha precisa ter pelo menos 8 caracteres.';
+  if (p.length > 200) return 'A senha é longa demais.';
+  return null;
+}
+
+function findUser(username) {
+  const u = String(username || '').trim().toLowerCase();
+  return usersMemory.find((x) => x.username === u) || null;
+}
+
+function publicUserView(user) {
+  if (!user) return null;
+  return {
+    username: user.username,
+    name: user.name || user.username,
+    email: user.email || '',
+    role: user.role,
+    status: user.status,
+    createdAt: user.createdAt,
+    lastLoginAt: user.lastLoginAt || null,
+    home: getUserHome(user),
+  };
+}
+
+function getUserHome(user) {
+  return { bucket: config.usersBucket, prefix: `${user.username}/` };
+}
+
+async function ensureUserHome(user) {
+  await s3Request({
+    method: 'PUT',
+    bucket: config.usersBucket,
+    key: `${user.username}/.keep`,
+    headers: { 'content-type': 'text/plain; charset=utf-8' },
+    body: '',
+  }).catch(() => {});
+  overviewCache.ts = 0;
+}
+
+async function bootstrapAccounts() {
+  if (!config.accessKeyId || !config.secretAccessKey) return;
+  // Garante o bucket dos espaços pessoais (ignora erro se já existir)
+  await s3Request({ method: 'PUT', bucket: config.usersBucket }).catch(() => {});
+
+  if (!usersMemory.some((u) => u.role === 'admin')) {
+    const username = String(config.adminUser || '').trim().toLowerCase();
+    if (!USERNAME_RE.test(username) || !config.adminPass) {
+      console.warn('[Garage Drive] Nenhum administrador cadastrado. Defina DRIVE_ADMIN_USER e DRIVE_ADMIN_PASS e reinicie.');
+      return;
+    }
+    const admin = {
+      username,
+      name: config.adminName || username,
+      email: '',
+      role: 'admin',
+      status: 'active',
+      passwordHash: hashPassword(config.adminPass),
+      createdAt: new Date().toISOString(),
+    };
+    usersMemory = usersMemory.filter((u) => u.username !== username);
+    usersMemory.push(admin);
+    saveUsersStore();
+    console.log(`[Garage Drive] Administrador "${username}" criado. Já pode remover DRIVE_ADMIN_PASS do arquivo .env.`);
+  }
+
+  for (const u of usersMemory.filter((x) => x.status === 'active')) {
+    await ensureUserHome(u);
+  }
+}
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim());
+  }
+  return out;
+}
+
+function isHttpsRequest(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  return proto === 'https' || config.publicDriveUrl.startsWith('https://');
+}
+
+function sessionTokenHash(token) {
+  return sha256Hex(`gd-session:${token}`);
+}
+
+function createSession(req, res, user) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const maxAgeSec = Math.max(1, config.sessionDays) * 86400;
+  sessionsMemory.push({
+    id: sessionTokenHash(token),
+    username: user.username,
+    createdAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + maxAgeSec * 1000).toISOString(),
+    userAgent: String(req.headers['user-agent'] || '').slice(0, 160),
+  });
+  saveSessionsStore();
+  const secure = isHttpsRequest(req) ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secure}`);
+}
+
+function destroySession(req, res) {
+  const token = parseCookies(req)[SESSION_COOKIE];
+  if (token) {
+    const id = sessionTokenHash(token);
+    sessionsMemory = sessionsMemory.filter((s) => s.id !== id);
+    saveSessionsStore();
+  }
+  const secure = isHttpsRequest(req) ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`);
+}
+
+function getSessionUser(req) {
+  const token = parseCookies(req)[SESSION_COOKIE];
+  if (!token) return null;
+  const id = sessionTokenHash(token);
+  const session = sessionsMemory.find((s) => s.id === id);
+  if (!session) return null;
+  if (Date.parse(session.expiresAt) <= Date.now()) {
+    sessionsMemory = sessionsMemory.filter((s) => s.id !== id);
+    saveSessionsStore();
+    return null;
+  }
+  const user = findUser(session.username);
+  if (!user || user.status !== 'active') return null;
+  return user;
+}
+
+function clientIp(req) {
+  return String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
+    .split(',')[0]
+    .trim();
+}
+
+function isLoginThrottled(req, username) {
+  const k = `${clientIp(req)}|${username}`;
+  const entry = loginFailures.get(k);
+  if (!entry) return false;
+  if (Date.now() - entry.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.delete(k);
+    return false;
+  }
+  return entry.count >= LOGIN_MAX_FAILS;
+}
+
+function registerLoginFailure(req, username) {
+  const k = `${clientIp(req)}|${username}`;
+  const entry = loginFailures.get(k);
+  if (!entry || Date.now() - entry.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.set(k, { count: 1, firstAt: Date.now() });
+  } else {
+    entry.count += 1;
+  }
+}
+
+// Bloqueia requisições de escrita vindas de outra origem (CSRF), além do SameSite=Lax do cookie
+function isSameOriginWrite(req) {
+  if (req.method === 'GET' || req.method === 'HEAD') return true;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const originHost = new URL(origin).host;
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    return originHost === reqHost;
+  } catch {
+    return false;
+  }
+}
+
+function isSafeKey(key) {
+  return !String(key || '')
+    .split('/')
+    .some((seg) => seg === '..' || seg === '.');
+}
+
+// Raízes acessíveis: admin vê tudo; usuário vê o próprio espaço + pastas compartilhadas com ele
+function getAccessRoots(user) {
+  if (!user || user.role === 'admin') return null;
+  const roots = [{ ...getUserHome(user), permission: 'write', source: 'home' }];
+  for (const g of grantsMemory) {
+    if (g.grantee === user.username) {
+      roots.push({ bucket: g.bucket, prefix: g.prefix, permission: g.permission, source: 'grant', grantId: g.id });
     }
   }
-  res.writeHead(401, {
-    'WWW-Authenticate': `Basic realm="${config.appName}"`,
-    'Content-Type': 'text/plain; charset=utf-8',
-  });
-  res.end('Autenticação necessária.');
+  return roots;
+}
+
+function canAccess(user, bucket, key, need = 'read') {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (!bucket || !isSafeKey(key)) return false;
+  const k = String(key || '');
+  return getAccessRoots(user).some(
+    (r) => r.bucket === bucket && k.startsWith(r.prefix) && (need === 'read' || r.permission === 'write')
+  );
+}
+
+// Para listagens de pasta: o prefixo inteiro precisa estar dentro de uma raiz acessível
+function canAccessPrefix(user, bucket, prefix, need = 'read') {
+  const p = String(prefix || '');
+  if (user?.role === 'admin') return true;
+  if (!p) return false;
+  return canAccess(user, bucket, p.endsWith('/') ? p : `${p}/`, need);
+}
+
+function requireAdmin(user, res) {
+  if (user?.role === 'admin') return true;
+  sendJson(res, 403, { error: 'Apenas administradores podem fazer isso.' });
   return false;
+}
+
+function denyAccess(res) {
+  sendJson(res, 403, { error: 'Você não tem permissão para acessar este local.' });
+}
+
+// Filtra o overview global para o que o usuário pode ver e recalcula totais
+function filterOverviewForUser(overview, user) {
+  const roots = getAccessRoots(user);
+  const homeInfo = getUserHome(user);
+  const sharedWithMe = grantsMemory
+    .filter((g) => g.grantee === user.username)
+    .map((g) => ({ ...g, ownerName: findUser(g.owner)?.name || g.owner }));
+  const sharedByMe = grantsMemory
+    .filter((g) => g.owner === user.username)
+    .map((g) => ({ ...g, granteeName: findUser(g.grantee)?.name || g.grantee }));
+  const workspace = { home: homeInfo, sharedWithMe, sharedByMe };
+
+  if (!roots) {
+    return { ...overview, me: publicUserView(user), workspace };
+  }
+
+  const objects = overview.objects.filter((o) => canAccess(user, o.bucket, o.key, 'read'));
+  const folderMarkers = (overview.folderMarkers || []).filter((m) => canAccess(user, m.bucket, m.prefix, 'read'));
+  const bucketNames = new Set(roots.map((r) => r.bucket));
+  const categories = { video: 0, image: 0, audio: 0, document: 0, backup: 0, code: 0, other: 0 };
+  let bytes = 0;
+  for (const o of objects) {
+    bytes += o.size;
+    categories[o.category] = (categories[o.category] || 0) + 1;
+  }
+
+  const buckets = overview.buckets
+    .filter((b) => bucketNames.has(b.name))
+    .map((b) => {
+      const mine = objects.filter((o) => o.bucket === b.name);
+      return {
+        ...b,
+        objectCount: mine.length,
+        totalBytes: mine.reduce((a, o) => a + o.size, 0),
+        latestModified: mine.reduce((acc, o) => (o.lastModified && (!acc || o.lastModified > acc) ? o.lastModified : acc), null),
+      };
+    });
+
+  const projectMap = new Map();
+  for (const o of objects) {
+    const base = overview.projects.find((p) => p.id === o.projectId);
+    if (!base) continue;
+    if (!projectMap.has(base.id)) {
+      projectMap.set(base.id, { ...base, buckets: new Set(), objectCount: 0, totalBytes: 0, latestModified: null, categories: {} });
+    }
+    const e = projectMap.get(base.id);
+    e.buckets.add(o.bucket);
+    e.objectCount += 1;
+    e.totalBytes += o.size;
+    e.categories[o.category] = (e.categories[o.category] || 0) + 1;
+    if (o.lastModified && (!e.latestModified || o.lastModified > e.latestModified)) e.latestModified = o.lastModified;
+  }
+  const projects = Array.from(projectMap.values()).map((p) => ({ ...p, buckets: Array.from(p.buckets) }));
+
+  return {
+    ...overview,
+    server: { ...overview.server, webUi: '', capacityBytes: overview.server.capacityBytes },
+    totals: { buckets: buckets.length, projects: projects.length, objects: objects.length, bytes, categories },
+    sharesCount: sharesMemory.filter((s) => s.owner === user.username && !isShareExpired(s)).length,
+    buckets,
+    projects,
+    objects,
+    folderMarkers,
+    me: publicUserView(user),
+    workspace,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1937,7 +2243,364 @@ const STATIC_FILES = {
   '/js/tour.js': { file: path.join(__dirname, 'js', 'tour.js'), mime: 'application/javascript; charset=utf-8' },
   '/js/app.js': { file: path.join(__dirname, 'js', 'app.js'), mime: 'application/javascript; charset=utf-8' },
   '/js/share.js': { file: path.join(__dirname, 'js', 'share.js'), mime: 'application/javascript; charset=utf-8' },
+  '/css/login.css': { file: path.join(__dirname, 'css', 'login.css'), mime: 'text/css; charset=utf-8' },
+  '/js/login.js': { file: path.join(__dirname, 'js', 'login.js'), mime: 'application/javascript; charset=utf-8' },
 };
+
+// Arquivos liberados sem sessão (tela de login e página pública de links /s/)
+const PUBLIC_STATIC = new Set(['/share.html', '/css/styles.css', '/js/format.js', '/js/share.js', '/css/login.css', '/js/login.js']);
+
+function serveStaticFile(res, target) {
+  if (!fs.existsSync(target.file)) {
+    res.writeHead(404);
+    res.end('Not found');
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': target.mime, 'Cache-Control': 'no-cache' });
+  fs.createReadStream(target.file).pipe(res);
+}
+
+function sanitizeNextPath(raw) {
+  const p = String(raw || '/');
+  return p.startsWith('/') && !p.startsWith('//') && !p.startsWith('/login') ? p : '/';
+}
+
+// Rotas de autenticação e administração de contas (/api/auth/*, /api/admin/*, /api/users, /api/grants)
+async function handleAccountRoutes(req, res, pathname, user) {
+  if (req.method === 'POST' && pathname === '/api/auth/login') {
+    const body = await readJsonBody(req);
+    const username = String(body.username || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (isLoginThrottled(req, username)) {
+      sendJson(res, 429, { error: 'Muitas tentativas. Aguarde 15 minutos e tente de novo.' });
+      return true;
+    }
+    const found = findUser(username);
+    const ok = found && verifyPassword(password, found.passwordHash);
+    if (!ok) {
+      registerLoginFailure(req, username);
+      sendJson(res, 401, { error: 'Usuário ou senha incorretos.' });
+      return true;
+    }
+    if (found.status === 'pending') {
+      sendJson(res, 403, { error: 'Seu cadastro está aguardando aprovação do administrador.' });
+      return true;
+    }
+    if (found.status !== 'active') {
+      sendJson(res, 403, { error: 'Esta conta está desativada. Fale com o administrador.' });
+      return true;
+    }
+    loginFailures.delete(`${clientIp(req)}|${username}`);
+    found.lastLoginAt = new Date().toISOString();
+    saveUsersStore();
+    createSession(req, res, found);
+    sendJson(res, 200, { ok: true, user: publicUserView(found), next: sanitizeNextPath(body.next) });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/auth/signup') {
+    if (config.signupMode === 'closed') {
+      sendJson(res, 403, { error: 'O cadastro público está desativado. Peça um acesso ao administrador.' });
+      return true;
+    }
+    const body = await readJsonBody(req);
+    const username = String(body.username || '').trim().toLowerCase();
+    const name = String(body.name || '').trim().slice(0, 80);
+    const email = String(body.email || '').trim().slice(0, 120);
+    if (isLoginThrottled(req, 'signup')) {
+      sendJson(res, 429, { error: 'Muitas tentativas. Aguarde alguns minutos.' });
+      return true;
+    }
+    if (!USERNAME_RE.test(username)) {
+      sendJson(res, 400, { error: 'Usuário inválido. Use 3 a 32 letras minúsculas, números, ponto, hífen ou _.' });
+      return true;
+    }
+    if (!name) {
+      sendJson(res, 400, { error: 'Informe seu nome.' });
+      return true;
+    }
+    const pwErr = validatePasswordStrength(body.password);
+    if (pwErr) {
+      sendJson(res, 400, { error: pwErr });
+      return true;
+    }
+    if (findUser(username)) {
+      registerLoginFailure(req, 'signup');
+      sendJson(res, 409, { error: 'Este usuário já existe. Escolha outro.' });
+      return true;
+    }
+    const status = config.signupMode === 'open' ? 'active' : 'pending';
+    const created = {
+      username,
+      name,
+      email,
+      role: 'user',
+      status,
+      passwordHash: hashPassword(body.password),
+      createdAt: new Date().toISOString(),
+    };
+    usersMemory.push(created);
+    saveUsersStore();
+    if (status === 'active') {
+      await ensureUserHome(created);
+      createSession(req, res, created);
+    }
+    sendJson(res, 201, { ok: true, status, user: publicUserView(created) });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/auth/logout') {
+    destroySession(req, res);
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  if (!pathname.startsWith('/api/auth/') && !pathname.startsWith('/api/admin/') && pathname !== '/api/users' && !pathname.startsWith('/api/grants')) {
+    return false;
+  }
+  if (!user) {
+    sendJson(res, 401, { error: 'Sessão expirada. Faça login novamente.' });
+    return true;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/auth/me') {
+    sendJson(res, 200, { ok: true, user: publicUserView(user), signupMode: config.signupMode });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/auth/password') {
+    const body = await readJsonBody(req);
+    if (!verifyPassword(String(body.currentPassword || ''), user.passwordHash)) {
+      sendJson(res, 400, { error: 'Senha atual incorreta.' });
+      return true;
+    }
+    const pwErr = validatePasswordStrength(body.newPassword);
+    if (pwErr) {
+      sendJson(res, 400, { error: pwErr });
+      return true;
+    }
+    user.passwordHash = hashPassword(body.newPassword);
+    saveUsersStore();
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  // Diretório de pessoas (para escolher com quem compartilhar uma pasta)
+  if (req.method === 'GET' && pathname === '/api/users') {
+    const people = usersMemory
+      .filter((u) => u.status === 'active' && u.username !== user.username)
+      .map((u) => ({ username: u.username, name: u.name || u.username, role: u.role }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    sendJson(res, 200, { ok: true, users: people });
+    return true;
+  }
+
+  // Compartilhamento interno de pastas entre usuários
+  if (req.method === 'GET' && pathname === '/api/grants') {
+    const visible = user.role === 'admin' ? grantsMemory : grantsMemory.filter((g) => g.owner === user.username || g.grantee === user.username);
+    sendJson(res, 200, {
+      ok: true,
+      grants: visible.map((g) => ({
+        ...g,
+        ownerName: findUser(g.owner)?.name || g.owner,
+        granteeName: findUser(g.grantee)?.name || g.grantee,
+      })),
+    });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/grants') {
+    const body = await readJsonBody(req);
+    const bucket = String(body.bucket || '').trim();
+    let prefix = String(body.prefix || '').trim().replace(/^\/+/, '');
+    if (prefix && !prefix.endsWith('/')) prefix += '/';
+    const permission = body.permission === 'write' ? 'write' : 'read';
+    const grantees = (Array.isArray(body.grantees) ? body.grantees : [body.grantee])
+      .map((g) => String(g || '').trim().toLowerCase())
+      .filter(Boolean);
+    if (!isValidBucketName(bucket) || !isSafeKey(prefix)) {
+      sendJson(res, 400, { error: 'Pasta inválida.' });
+      return true;
+    }
+    // Usuário comum só compartilha pastas do próprio espaço (não pode repassar o que recebeu)
+    const ownHome = getUserHome(user);
+    const ownsFolder = user.role === 'admin' || (bucket === ownHome.bucket && prefix.startsWith(ownHome.prefix));
+    if (!ownsFolder) {
+      sendJson(res, 403, { error: 'Você só pode compartilhar pastas do seu próprio espaço.' });
+      return true;
+    }
+    if (!prefix && user.role !== 'admin') {
+      sendJson(res, 400, { error: 'Escolha uma pasta para compartilhar.' });
+      return true;
+    }
+    if (grantees.length === 0) {
+      sendJson(res, 400, { error: 'Escolha ao menos uma pessoa.' });
+      return true;
+    }
+    const created = [];
+    for (const username of grantees) {
+      const target = findUser(username);
+      if (!target || target.status !== 'active' || target.username === user.username) continue;
+      const existing = grantsMemory.find((g) => g.bucket === bucket && g.prefix === prefix && g.grantee === target.username);
+      if (existing) {
+        existing.permission = permission;
+        created.push(existing);
+        continue;
+      }
+      const grant = {
+        id: crypto.randomBytes(8).toString('hex'),
+        bucket,
+        prefix,
+        owner: user.username,
+        grantee: target.username,
+        permission,
+        createdAt: new Date().toISOString(),
+      };
+      grantsMemory.push(grant);
+      created.push(grant);
+    }
+    if (created.length === 0) {
+      sendJson(res, 400, { error: 'Nenhuma pessoa válida selecionada.' });
+      return true;
+    }
+    saveGrantsStore();
+    sendJson(res, 201, { ok: true, grants: created });
+    return true;
+  }
+
+  const grantMatch = pathname.match(/^\/api\/grants\/([a-f0-9]{16})$/);
+  if (grantMatch && req.method === 'DELETE') {
+    const grant = grantsMemory.find((g) => g.id === grantMatch[1]);
+    if (!grant) {
+      sendJson(res, 404, { error: 'Compartilhamento não encontrado.' });
+      return true;
+    }
+    // Dono revoga; quem recebeu pode sair da pasta; admin pode tudo
+    if (user.role !== 'admin' && grant.owner !== user.username && grant.grantee !== user.username) {
+      denyAccess(res);
+      return true;
+    }
+    grantsMemory = grantsMemory.filter((g) => g.id !== grant.id);
+    saveGrantsStore();
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  // Painel de usuários (somente admin)
+  if (pathname === '/api/admin/users' || pathname.startsWith('/api/admin/users/')) {
+    if (!requireAdmin(user, res)) return true;
+
+    if (req.method === 'GET' && pathname === '/api/admin/users') {
+      const list = usersMemory
+        .map((u) => ({
+          ...publicUserView(u),
+          sharedWith: grantsMemory.filter((g) => g.grantee === u.username).length,
+        }))
+        .sort((a, b) => (a.status === 'pending' ? -1 : 0) - (b.status === 'pending' ? -1 : 0) || a.name.localeCompare(b.name, 'pt-BR'));
+      sendJson(res, 200, { ok: true, users: list, signupMode: config.signupMode });
+      return true;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/admin/users') {
+      const body = await readJsonBody(req);
+      const username = String(body.username || '').trim().toLowerCase();
+      if (!USERNAME_RE.test(username)) {
+        sendJson(res, 400, { error: 'Usuário inválido. Use 3 a 32 letras minúsculas, números, ponto, hífen ou _.' });
+        return true;
+      }
+      if (findUser(username)) {
+        sendJson(res, 409, { error: 'Este usuário já existe.' });
+        return true;
+      }
+      const pwErr = validatePasswordStrength(body.password);
+      if (pwErr) {
+        sendJson(res, 400, { error: pwErr });
+        return true;
+      }
+      const created = {
+        username,
+        name: String(body.name || '').trim().slice(0, 80) || username,
+        email: String(body.email || '').trim().slice(0, 120),
+        role: body.role === 'admin' ? 'admin' : 'user',
+        status: 'active',
+        passwordHash: hashPassword(body.password),
+        createdAt: new Date().toISOString(),
+      };
+      usersMemory.push(created);
+      saveUsersStore();
+      await ensureUserHome(created);
+      sendJson(res, 201, { ok: true, user: publicUserView(created) });
+      return true;
+    }
+
+    const userMatch = pathname.match(/^\/api\/admin\/users\/([a-z0-9._-]{3,32})$/);
+    const target = userMatch ? findUser(userMatch[1]) : null;
+    if (userMatch && !target) {
+      sendJson(res, 404, { error: 'Usuário não encontrado.' });
+      return true;
+    }
+
+    if (target && req.method === 'PATCH') {
+      const body = await readJsonBody(req);
+      const isSelf = target.username === user.username;
+      if (body.status !== undefined) {
+        if (!['active', 'disabled'].includes(body.status)) {
+          sendJson(res, 400, { error: 'Status inválido.' });
+          return true;
+        }
+        if (isSelf && body.status !== 'active') {
+          sendJson(res, 400, { error: 'Você não pode desativar a própria conta.' });
+          return true;
+        }
+        const wasActive = target.status === 'active';
+        target.status = body.status;
+        if (target.status === 'active' && !wasActive) await ensureUserHome(target);
+        if (target.status !== 'active') sessionsMemory = sessionsMemory.filter((s) => s.username !== target.username);
+      }
+      if (body.role !== undefined) {
+        if (isSelf && body.role !== 'admin') {
+          sendJson(res, 400, { error: 'Você não pode remover o próprio acesso de administrador.' });
+          return true;
+        }
+        target.role = body.role === 'admin' ? 'admin' : 'user';
+      }
+      if (body.name !== undefined) target.name = String(body.name).trim().slice(0, 80) || target.username;
+      if (body.email !== undefined) target.email = String(body.email).trim().slice(0, 120);
+      if (body.password) {
+        const pwErr = validatePasswordStrength(body.password);
+        if (pwErr) {
+          sendJson(res, 400, { error: pwErr });
+          return true;
+        }
+        target.passwordHash = hashPassword(body.password);
+        sessionsMemory = sessionsMemory.filter((s) => s.username !== target.username);
+      }
+      saveUsersStore();
+      saveSessionsStore();
+      sendJson(res, 200, { ok: true, user: publicUserView(target) });
+      return true;
+    }
+
+    if (target && req.method === 'DELETE') {
+      if (target.username === user.username) {
+        sendJson(res, 400, { error: 'Você não pode excluir a própria conta.' });
+        return true;
+      }
+      // Remove o acesso; os arquivos do espaço pessoal continuam no bucket (o admin decide o destino)
+      usersMemory = usersMemory.filter((u) => u.username !== target.username);
+      sessionsMemory = sessionsMemory.filter((s) => s.username !== target.username);
+      grantsMemory = grantsMemory.filter((g) => g.grantee !== target.username && g.owner !== target.username);
+      saveUsersStore();
+      saveSessionsStore();
+      saveGrantsStore();
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+  }
+
+  sendJson(res, 404, { error: 'Rota não encontrada.' });
+  return true;
+}
 
 // ---------------------------------------------------------------------------
 // 11. Router Principal
@@ -1952,15 +2615,41 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         service: 'garage-drive',
-        version: '2.3.0',
+        version: '2.4.0',
         appName: config.appName,
         configured: Boolean(config.accessKeyId && config.secretAccessKey),
       });
       return;
     }
 
-    // Autenticação embutida opcional (libera apenas rotas públicas /s/:code e /api/public/shares/*)
-    if (!checkBuiltInAuth(req, res, pathname)) return;
+    if (!isSameOriginWrite(req)) {
+      sendJson(res, 403, { error: 'Origem da requisição não permitida.' });
+      return;
+    }
+
+    const user = getSessionUser(req);
+
+    // Tela de login (pública). Quem já está logado vai direto para o Drive.
+    if (req.method === 'GET' && (pathname === '/login' || pathname === '/login.html')) {
+      if (user) {
+        res.writeHead(302, { Location: sanitizeNextPath(urlObj.searchParams.get('next')) });
+        res.end();
+        return;
+      }
+      serveStaticFile(res, { file: path.join(__dirname, 'login.html'), mime: 'text/html; charset=utf-8' });
+      return;
+    }
+
+    // Branding público para a tela de login
+    if (req.method === 'GET' && pathname === '/api/public/brand') {
+      sendJson(res, 200, { ok: true, appName: config.appName, subtitle: config.brandSubtitle, signupMode: config.signupMode });
+      return;
+    }
+
+    if (pathname.startsWith('/api/auth/') || pathname.startsWith('/api/admin/') || pathname === '/api/users' || pathname.startsWith('/api/grants')) {
+      await handleAccountRoutes(req, res, pathname, user);
+      return;
+    }
 
     // Logo (customizada via env ou SVG padrão open-source)
     if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/assets/logo-dark') {
@@ -1982,16 +2671,19 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Assets estáticos
+    // Assets estáticos (o app exige sessão; login e página pública de links não)
     if (req.method === 'GET' && STATIC_FILES[pathname]) {
-      const target = STATIC_FILES[pathname];
-      if (!fs.existsSync(target.file)) {
-        res.writeHead(404);
-        res.end('Not found');
+      if (!user && !PUBLIC_STATIC.has(pathname)) {
+        if (pathname === '/' || pathname === '/index.html') {
+          res.writeHead(302, { Location: '/login' });
+          res.end();
+        } else {
+          res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Faça login para continuar.');
+        }
         return;
       }
-      res.writeHead(200, { 'Content-Type': target.mime, 'Cache-Control': 'no-cache' });
-      fs.createReadStream(target.file).pipe(res);
+      serveStaticFile(res, STATIC_FILES[pathname]);
       return;
     }
 
@@ -2274,14 +2966,19 @@ const server = http.createServer(async (req, res) => {
     }
 
     // -----------------------------------------------------------------------
-    // Rotas Administrativas Autenticadas
+    // Rotas Autenticadas (sessão obrigatória; permissões por usuário)
     // -----------------------------------------------------------------------
+    if (!user) {
+      sendJson(res, 401, { error: 'Sessão expirada. Faça login novamente.' });
+      return;
+    }
+    const isAdmin = user.role === 'admin';
 
     // GET /api/overview
     if (req.method === 'GET' && pathname === '/api/overview') {
       const refresh = urlObj.searchParams.get('refresh') === '1';
       const overview = await buildOverview(refresh);
-      sendJson(res, 200, overview);
+      sendJson(res, 200, filterOverviewForUser(overview, user));
       return;
     }
 
@@ -2289,6 +2986,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/shares' && req.method === 'GET') {
       const origin = getBaseOrigin(req);
       const list = sharesMemory
+        .filter((s) => isAdmin || s.owner === user.username)
         .slice()
         .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
         .map((s) => ({
@@ -2324,6 +3022,7 @@ const server = http.createServer(async (req, res) => {
           : null,
         allowUpload: Boolean(kind === 'drop' || body.allowUpload),
         allowReview: body.allowReview !== false,
+        owner: user.username,
         createdAt: new Date().toISOString(),
         expiresAt: computeShareExpiresAt(body.expiresIn ?? '7d'),
         views: 0,
@@ -2336,6 +3035,19 @@ const server = http.createServer(async (req, res) => {
       }
       if (kind === 'collection' && (!share.items || share.items.length === 0)) {
         sendJson(res, 400, { error: 'Selecione ao menos um arquivo para compartilhar.' });
+        return;
+      }
+
+      // Só gera link público do que a pessoa pode ler (e, para recebimento, gravar)
+      const needWrite = share.allowUpload ? 'write' : 'read';
+      const allowed =
+        kind === 'file'
+          ? canAccess(user, share.bucket, share.key, needWrite)
+          : kind === 'collection'
+            ? share.items.every((i) => canAccess(user, i.bucket, i.key, 'read'))
+            : canAccessPrefix(user, share.bucket, share.prefix || '', needWrite);
+      if (!allowed) {
+        denyAccess(res);
         return;
       }
 
@@ -2361,6 +3073,11 @@ const server = http.createServer(async (req, res) => {
     const delShareMatch = pathname.match(/^\/api\/shares\/([a-zA-Z0-9_-]{4,32})$/);
     if (delShareMatch && req.method === 'DELETE') {
       const code = delShareMatch[1];
+      const target = sharesMemory.find((s) => s.code === code);
+      if (target && !isAdmin && target.owner !== user.username) {
+        denyAccess(res);
+        return;
+      }
       const before = sharesMemory.length;
       sharesMemory = sharesMemory.filter((s) => s.code !== code);
       saveSharesStore();
@@ -2376,6 +3093,7 @@ const server = http.createServer(async (req, res) => {
       if (Array.isArray(body.items)) {
         for (const it of body.items) {
           if (!it?.bucket || !it?.key || !isValidBucketName(it.bucket)) continue;
+          if (!canAccess(user, String(it.bucket), String(it.key), 'read')) continue;
           zipEntries.push({
             bucket: String(it.bucket),
             key: String(it.key),
@@ -2391,7 +3109,7 @@ const server = http.createServer(async (req, res) => {
           const folderLabel = pref ? pref.replace(/\/+$/, '').split('/').pop() : fl.bucket;
           const objs = await listObjectsInBucket(fl.bucket, pref);
           for (const o of objs) {
-            if (o.isFolderMarker) continue;
+            if (o.isFolderMarker || !canAccess(user, fl.bucket, o.key, 'read')) continue;
             const rel = pref && o.key.startsWith(pref) ? o.key.slice(pref.length) : o.key;
             zipEntries.push({
               bucket: fl.bucket,
@@ -2428,6 +3146,10 @@ const server = http.createServer(async (req, res) => {
         await Promise.all(
           slice.map(async (it) => {
             if (!it?.bucket || !it?.key || !isValidBucketName(it.bucket)) return;
+            if (!canAccess(user, it.bucket, it.key, 'write')) {
+              errors.push(`${it.bucket}/${it.key}: sem permissão`);
+              return;
+            }
             try {
               const delRes = await s3Request({ method: 'DELETE', bucket: it.bucket, key: it.key });
               if (delRes.status >= 400) throw parseS3Error(delRes);
@@ -2455,6 +3177,10 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: 'Informe o bucket de destino e ao menos um arquivo.' });
         return;
       }
+      if (!canAccessPrefix(user, targetBucket, targetPrefix, 'write')) {
+        denyAccess(res);
+        return;
+      }
 
       let moved = 0;
       const errors = [];
@@ -2463,6 +3189,10 @@ const server = http.createServer(async (req, res) => {
         const baseName = path.posix.basename(it.key);
         const destKey = `${targetPrefix}${baseName}`;
         if (it.bucket === targetBucket && it.key === destKey) continue;
+        if (!canAccess(user, it.bucket, it.key, 'write')) {
+          errors.push(`${it.bucket}/${it.key}: sem permissão`);
+          continue;
+        }
 
         try {
           const copyRes = await s3Request({
@@ -2491,7 +3221,7 @@ const server = http.createServer(async (req, res) => {
       const items = Array.isArray(body.items) ? body.items : [];
       const expires = Number(body.expires || 86400);
       const links = items
-        .filter((it) => it?.bucket && it?.key && isValidBucketName(it.bucket))
+        .filter((it) => it?.bucket && it?.key && isValidBucketName(it.bucket) && canAccess(user, it.bucket, it.key, 'read'))
         .map((it) => {
           const pubBase = config.publicBucketUrls[it.bucket] ? String(config.publicBucketUrls[it.bucket]).replace(/\/+$/, '') : null;
           const url = pubBase
@@ -2505,6 +3235,7 @@ const server = http.createServer(async (req, res) => {
 
     // POST /api/buckets
     if (req.method === 'POST' && pathname === '/api/buckets') {
+      if (!requireAdmin(user, res)) return;
       const body = await readJsonBody(req);
       const name = String(body.name || '').trim().toLowerCase();
       if (!isValidBucketName(name)) {
@@ -2528,6 +3259,7 @@ const server = http.createServer(async (req, res) => {
         const objs = await listObjectsInBucket(String(body.bucket), String(body.prefix || ''));
         items = objs.filter((o) => !o.isFolderMarker).map((o) => ({ bucket: o.bucket, key: o.key }));
       }
+      items = items.filter((it) => canAccess(user, String(it?.bucket || ''), String(it?.key || ''), 'read'));
       const brief = buildReviewBriefingMarkdown(items, String(body.title || 'Revisão do Drive'));
       sendJson(res, 200, { ok: true, ...brief });
       return;
@@ -2549,12 +3281,20 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
           return;
         }
+        if (!canAccess(user, bucket, key, 'read')) {
+          denyAccess(res);
+          return;
+        }
         sendJson(res, 200, { ok: true, review: getFileReview(bucket, key) });
         return;
       }
 
       if (req.method === 'DELETE' && step === 'comment') {
         const key = urlObj.searchParams.get('key') || '';
+        if (!canAccess(user, bucket, key, 'write')) {
+          denyAccess(res);
+          return;
+        }
         const commentId = urlObj.searchParams.get('commentId') || '';
         const review = deleteFileReviewComment(bucket, key, commentId);
         sendJson(res, 200, { ok: true, review });
@@ -2565,6 +3305,10 @@ const server = http.createServer(async (req, res) => {
       const key = String(body.key || '');
       if (!key) {
         sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
+        return;
+      }
+      if (!canAccess(user, bucket, key, 'read')) {
+        denyAccess(res);
         return;
       }
 
@@ -2603,6 +3347,10 @@ const server = http.createServer(async (req, res) => {
       const key = urlObj.searchParams.get('key') || '';
       if (!key) {
         sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
+        return;
+      }
+      if (!canAccess(user, bucket, key, 'read')) {
+        denyAccess(res);
         return;
       }
 
@@ -2651,6 +3399,10 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
           return;
         }
+        if (!canAccess(user, bucket, key, 'write')) {
+          denyAccess(res);
+          return;
+        }
         const initRes = await s3Request({
           method: 'POST',
           bucket,
@@ -2670,6 +3422,10 @@ const server = http.createServer(async (req, res) => {
         const partNumber = urlObj.searchParams.get('partNumber') || '';
         if (!key || !uploadId || !partNumber) {
           sendJson(res, 400, { error: 'Parâmetros key, uploadId e partNumber são obrigatórios.' });
+          return;
+        }
+        if (!canAccess(user, bucket, key, 'write')) {
+          denyAccess(res);
           return;
         }
         const chunkBuf = await readStreamBuffer(req);
@@ -2693,6 +3449,10 @@ const server = http.createServer(async (req, res) => {
         const parts = Array.isArray(body.parts) ? body.parts : [];
         if (!key || !uploadId || parts.length === 0) {
           sendJson(res, 400, { error: 'Parâmetros key, uploadId e parts são obrigatórios.' });
+          return;
+        }
+        if (!canAccess(user, bucket, key, 'write')) {
+          denyAccess(res);
           return;
         }
         parts.sort((a, b) => a.partNumber - b.partNumber);
@@ -2719,7 +3479,7 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req);
         const key = String(body.key || '').replace(/^\/+/, '');
         const uploadId = String(body.uploadId || '');
-        if (key && uploadId) {
+        if (key && uploadId && canAccess(user, bucket, key, 'write')) {
           await s3Request({ method: 'DELETE', bucket, key, queryParams: { uploadId } }).catch(() => {});
         }
         sendJson(res, 200, { ok: true });
@@ -2741,7 +3501,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'GET' && action === 'zip') {
         const prefix = (urlObj.searchParams.get('prefix') || '').replace(/^\/+/, '');
         const objs = await listObjectsInBucket(bucket, prefix);
-        const real = objs.filter((o) => !o.isFolderMarker);
+        const real = objs.filter((o) => !o.isFolderMarker && canAccess(user, bucket, o.key, 'read'));
         if (real.length === 0) {
           sendJson(res, 404, { error: 'Nenhum arquivo encontrado nesta pasta para compactar.' });
           return;
@@ -2764,6 +3524,10 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
           return;
         }
+        if (!canAccess(user, bucket, key, 'read')) {
+          denyAccess(res);
+          return;
+        }
         await streamS3ObjectHttp(req, res, bucket, key, urlObj.searchParams.get('download') === '1');
         return;
       }
@@ -2776,13 +3540,17 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
           return;
         }
+        if (!canAccess(user, bucket, key, 'read')) {
+          denyAccess(res);
+          return;
+        }
         try {
           const thumbPath = await getOrCreateVideoThumbnail(bucket, key, etag);
           const stat = fs.statSync(thumbPath);
           res.writeHead(200, {
             'Content-Type': 'image/jpeg',
             'Content-Length': String(stat.size),
-            'Cache-Control': 'public, max-age=604800, immutable',
+            'Cache-Control': 'private, max-age=604800, immutable',
           });
           fs.createReadStream(thumbPath).pipe(res);
         } catch (err) {
@@ -2797,6 +3565,10 @@ const server = http.createServer(async (req, res) => {
         const key = urlObj.searchParams.get('key') || '';
         if (!key) {
           sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
+          return;
+        }
+        if (!canAccess(user, bucket, key, 'read')) {
+          denyAccess(res);
           return;
         }
         const expires = Number(urlObj.searchParams.get('expires') || 86400);
@@ -2818,6 +3590,10 @@ const server = http.createServer(async (req, res) => {
         const key = (urlObj.searchParams.get('key') || '').replace(/^\/+/, '');
         if (!key) {
           sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
+          return;
+        }
+        if (!canAccess(user, bucket, key, 'write')) {
+          denyAccess(res);
           return;
         }
         const contentType = req.headers['x-file-content-type'] || guessMimeType(key);
@@ -2844,6 +3620,10 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         const markerKey = `${folderPath}/.keep`;
+        if (!canAccess(user, bucket, markerKey, 'write')) {
+          denyAccess(res);
+          return;
+        }
         const putRes = await s3Request({
           method: 'PUT',
           bucket,
@@ -2871,6 +3651,10 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 200, { ok: true, unchanged: true });
           return;
         }
+        if (!canAccess(user, bucket, sourceKey, 'write') || !canAccess(user, targetBucket, targetKey, 'write')) {
+          denyAccess(res);
+          return;
+        }
         const copySource = encodeS3Path(bucket, sourceKey);
         const copyRes = await s3Request({
           method: 'PUT',
@@ -2895,6 +3679,16 @@ const server = http.createServer(async (req, res) => {
         const recursive = urlObj.searchParams.get('recursive') === '1';
         if (!key) {
           sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
+          return;
+        }
+        const prefixToCheck = recursive ? (key.endsWith('/') ? key : `${key}/`) : key;
+        if (!canAccess(user, bucket, prefixToCheck, 'write')) {
+          denyAccess(res);
+          return;
+        }
+        // Ninguém (nem admin pela interface) apaga a raiz do espaço pessoal de alguém
+        if (bucket === config.usersBucket && /^[^/]+\/?$/.test(key) && recursive) {
+          sendJson(res, 400, { error: 'A pasta raiz de um espaço pessoal não pode ser excluída.' });
           return;
         }
         if (!recursive) {
@@ -2928,7 +3722,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(config.port, config.host, () => {
-  console.log(`\n  ${config.appName} v2.0 pronto em: http://${config.host}:${config.port}`);
+  bootstrapAccounts().catch((err) => console.error('[Garage Drive] Falha ao preparar contas:', err.message));
+  console.log(`\n  ${config.appName} v2.4 pronto em: http://${config.host}:${config.port}`);
   console.log(`  Endpoint S3 interno:     ${config.endpoint} (região: ${config.region})`);
   console.log(`  Endpoint S3 público:     ${config.publicEndpoint}`);
   console.log(`  Diretório de estado:     ${config.dataDir}`);

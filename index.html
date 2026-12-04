@@ -102,6 +102,22 @@
 
         <div class="nav-group">
           <div class="nav-group-header">
+            <span class="nav-group-label">MEU ESPAÇO</span>
+          </div>
+          <button id="nav-my-space" class="nav-item" data-open-home type="button" title="Sua área pessoal: só você (e quem você convidar) vê">
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+            </span>
+            <span class="nav-text">Minhas Pastas</span>
+          </button>
+          <div class="nav-subgroup-label">Compartilhados comigo</div>
+          <div id="sidebar-shared-with-me" class="nav-list">
+            <div class="nav-empty-hint">Nada compartilhado com você ainda.</div>
+          </div>
+        </div>
+
+        <div id="nav-group-projects" class="nav-group admin-only">
+          <div class="nav-group-header">
             <span class="nav-group-label">PROJETOS AGRUPADOS</span>
             <div style="display:flex;align-items:center;gap:6px">
               <span id="nav-projects-count" class="nav-mini-count">0</span>
@@ -115,7 +131,7 @@
           </div>
         </div>
 
-        <div class="nav-group">
+        <div id="nav-group-buckets" class="nav-group admin-only">
           <div class="nav-group-header">
             <span class="nav-group-label">BUCKETS S3</span>
             <button id="btn-new-bucket" class="nav-action-btn" type="button" title="Criar novo bucket no Garage">
@@ -141,6 +157,26 @@
           <a id="link-garage-webui" href="#" target="_blank" rel="noopener noreferrer">
             Painel Garage WebUI ↗
           </a>
+        </div>
+      </div>
+
+      <div id="sidebar-user" class="sidebar-user">
+        <button id="btn-user-menu" class="user-chip" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="user-menu">
+          <span id="user-avatar" class="user-avatar" aria-hidden="true">?</span>
+          <span class="user-meta">
+            <span id="user-name" class="user-name">Carregando…</span>
+            <span id="user-role" class="user-role"></span>
+          </span>
+          <svg class="user-caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+        </button>
+        <div id="user-menu" class="user-menu hidden" role="menu">
+          <button id="btn-open-users" class="user-menu-item admin-only" role="menuitem" type="button">
+            Gerenciar usuários
+            <span id="pending-users-badge" class="nav-badge attention hidden">0</span>
+          </button>
+          <button id="btn-open-my-shares" class="user-menu-item" role="menuitem" type="button">Pastas que compartilhei</button>
+          <button id="btn-open-password" class="user-menu-item" role="menuitem" type="button">Trocar senha</button>
+          <button id="btn-logout" class="user-menu-item danger" role="menuitem" type="button">Sair</button>
         </div>
       </div>
     </aside>
@@ -616,6 +652,125 @@
         <button class="btn-secondary" data-close-modal="modal-help" type="button">Fechar</button>
         <button id="btn-restart-tour-from-help" class="btn-primary-cyan" type="button" style="width:auto">Iniciar Tour Guiado Passo a Passo →</button>
       </div>
+    </div>
+  </div>
+
+  <!-- COMPARTILHAR PASTA COM PESSOAS (acesso interno, cada um no seu ambiente) -->
+  <div id="modal-share-user" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-share-user-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">COMPARTILHAMENTO INTERNO</span>
+          <h2 id="modal-share-user-title">Compartilhar pasta com pessoas</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-share-user" type="button" aria-label="Fechar">×</button>
+      </div>
+      <form id="form-share-user" class="modal-body">
+        <p id="share-user-target" class="modal-hint"></p>
+        <div class="form-field">
+          <label for="share-user-search">Pessoas</label>
+          <input id="share-user-search" type="search" class="input-control" placeholder="Buscar por nome ou usuário…" autocomplete="off" />
+          <div id="share-user-list" class="people-picker" role="group" aria-label="Escolha as pessoas"></div>
+        </div>
+        <div class="form-field">
+          <span class="field-label">Permissão</span>
+          <div class="segmented" role="radiogroup" aria-label="Permissão">
+            <label><input type="radio" name="share-user-permission" value="read" checked /> <span>Pode ver e baixar</span></label>
+            <label><input type="radio" name="share-user-permission" value="write" /> <span>Pode editar e enviar</span></label>
+          </div>
+        </div>
+        <div id="share-user-current" class="share-current"></div>
+        <div class="modal-footer flush">
+          <button class="btn-secondary" data-close-modal="modal-share-user" type="button">Cancelar</button>
+          <button id="btn-confirm-share-user" class="btn-primary-navy" type="submit">Compartilhar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- PASTAS QUE COMPARTILHEI -->
+  <div id="modal-my-grants" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-my-grants-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">COMPARTILHAMENTO INTERNO</span>
+          <h2 id="modal-my-grants-title">Pastas compartilhadas</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-my-grants" type="button" aria-label="Fechar">×</button>
+      </div>
+      <div id="my-grants-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- PAINEL DE USUÁRIOS (ADMIN) -->
+  <div id="modal-users" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-users-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">ADMINISTRAÇÃO</span>
+          <h2 id="modal-users-title">Usuários do Drive</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-users" type="button" aria-label="Fechar">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="users-signup-hint" class="modal-hint"></p>
+        <div id="users-table" class="users-table"></div>
+        <details id="new-user-details" class="new-user-box">
+          <summary>+ Adicionar usuário</summary>
+          <form id="form-new-user" class="new-user-form">
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label for="new-user-name">Nome</label>
+                <input id="new-user-name" class="input-control" type="text" maxlength="80" required />
+              </div>
+              <div class="form-field">
+                <label for="new-user-username">Usuário</label>
+                <input id="new-user-username" class="input-control" type="text" pattern="[a-z0-9][a-z0-9._\-]{2,31}" maxlength="32" autocapitalize="none" required />
+              </div>
+              <div class="form-field">
+                <label for="new-user-email">E-mail (opcional)</label>
+                <input id="new-user-email" class="input-control" type="email" maxlength="120" />
+              </div>
+              <div class="form-field">
+                <label for="new-user-password">Senha inicial</label>
+                <input id="new-user-password" class="input-control" type="text" minlength="8" autocomplete="off" required />
+              </div>
+            </div>
+            <label class="checkbox-inline"><input id="new-user-admin" type="checkbox" /> Administrador (vê e gerencia todos os buckets)</label>
+            <div class="modal-footer flush">
+              <button id="btn-gen-password" class="btn-secondary" type="button">Gerar senha</button>
+              <button class="btn-primary-navy" type="submit">Criar usuário</button>
+            </div>
+          </form>
+        </details>
+      </div>
+    </div>
+  </div>
+
+  <!-- TROCAR SENHA -->
+  <div id="modal-password" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-password-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">MINHA CONTA</span>
+          <h2 id="modal-password-title">Trocar senha</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-password" type="button" aria-label="Fechar">×</button>
+      </div>
+      <form id="form-password" class="modal-body">
+        <div class="form-field">
+          <label for="pw-current">Senha atual</label>
+          <input id="pw-current" class="input-control" type="password" autocomplete="current-password" required />
+        </div>
+        <div class="form-field">
+          <label for="pw-new">Nova senha</label>
+          <input id="pw-new" class="input-control" type="password" autocomplete="new-password" minlength="8" required />
+        </div>
+        <div class="modal-footer flush">
+          <button class="btn-secondary" data-close-modal="modal-password" type="button">Cancelar</button>
+          <button class="btn-primary-navy" type="submit">Salvar nova senha</button>
+        </div>
+      </form>
     </div>
   </div>
 

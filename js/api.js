@@ -5,13 +5,75 @@
 
 const CHUNK_SIZE = 20 * 1024 * 1024; // 20 MB por parte
 
+export function redirectToLogin() {
+  const next = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  window.location.href = `/login?next=${encodeURIComponent(next)}`;
+}
+
 async function requestJson(url, options = {}) {
   const res = await fetch(url, options);
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    redirectToLogin();
+    throw new Error(data.error || 'Sessão expirada.');
+  }
   if (!res.ok) {
     throw new Error(data.error || `Falha HTTP ${res.status}`);
   }
   return data;
+}
+
+function sendJsonRequest(url, method, body) {
+  return requestJson(url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+}
+
+// Conta, usuários e compartilhamento interno de pastas
+export function fetchMe() {
+  return requestJson('/api/auth/me');
+}
+
+export function logout() {
+  return sendJsonRequest('/api/auth/logout', 'POST', {});
+}
+
+export function changeOwnPassword(currentPassword, newPassword) {
+  return sendJsonRequest('/api/auth/password', 'POST', { currentPassword, newPassword });
+}
+
+export function fetchUserDirectory() {
+  return requestJson('/api/users');
+}
+
+export function fetchAdminUsers() {
+  return requestJson('/api/admin/users');
+}
+
+export function createUserAdmin(body) {
+  return sendJsonRequest('/api/admin/users', 'POST', body);
+}
+
+export function updateUserAdmin(username, patch) {
+  return sendJsonRequest(`/api/admin/users/${encodeURIComponent(username)}`, 'PATCH', patch);
+}
+
+export function deleteUserAdmin(username) {
+  return requestJson(`/api/admin/users/${encodeURIComponent(username)}`, { method: 'DELETE' });
+}
+
+export function fetchGrants() {
+  return requestJson('/api/grants');
+}
+
+export function createGrant({ bucket, prefix, grantees, permission }) {
+  return sendJsonRequest('/api/grants', 'POST', { bucket, prefix, grantees, permission });
+}
+
+export function revokeGrant(id) {
+  return requestJson(`/api/grants/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
 export function fetchOverview(forceRefresh = false) {
@@ -214,7 +276,10 @@ function xhrSend(method, url, body, headers, onProgress) {
       } catch {
         // ignore
       }
-      if (xhr.status >= 200 && xhr.status < 300) {
+      if (xhr.status === 401) {
+        redirectToLogin();
+        reject(new Error('Sessão expirada.'));
+      } else if (xhr.status >= 200 && xhr.status < 300) {
         resolve(data);
       } else {
         reject(new Error(data.error || `Erro no upload (HTTP ${xhr.status})`));

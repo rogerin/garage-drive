@@ -578,7 +578,7 @@ export function renderProjectFoldersSection(projectId, childNodes) {
   `;
 }
 
-export function renderFoldersSection(folders) {
+export function renderFoldersSection(folders, canShareWithPeople = () => false) {
   if (!folders || folders.length === 0) return '';
   return `
     <div class="folders-grid">
@@ -592,6 +592,20 @@ export function renderFoldersSection(folders) {
               <div class="folder-sub">${f.count !== undefined ? `${formatNumber(f.count)} itens • ${formatBytes(f.bytes || 0)}` : 'Pasta'}</div>
             </div>
             <div class="folder-tile-actions" data-stop-prop="1">
+              ${
+                canShareWithPeople(f.bucket, f.prefix)
+                  ? `<button
+                class="row-icon-btn"
+                data-share-user-bucket="${escapeHtml(f.bucket)}"
+                data-share-user-prefix="${escapeHtml(f.prefix)}"
+                data-share-user-name="${escapeHtml(f.name)}"
+                type="button"
+                title="Compartilhar pasta com pessoas do Drive"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg>
+              </button>`
+                  : ''
+              }
               <button
                 class="row-icon-btn"
                 data-share-folder-bucket="${escapeHtml(f.bucket)}"

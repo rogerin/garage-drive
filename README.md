@@ -8,7 +8,7 @@ Construído em **HTML, CSS e JavaScript puro** com uma ponte Node.js **zero-depe
 
 ---
 
-## Principais recursos (v2.1)
+## Principais recursos (v2.4)
 
 - **Modo Review & Aprovação estilo *Frame.io*:** comente no **segundo exato do vídeo** (`00:14`) com auto-pause e marcadores clicáveis na timeline, aprove ou peça ajustes em 1 clique (`✓ Aprovado` / `🛠️ Pedir Ajuste`) direto nos links públicos `/s/:code` ou no painel, filtre criativos por status de aprovação e gere em 1 clique um **Briefing/Prompt em Markdown** pronto para agentes de IA ou editores.
 - **Todos os buckets em um só lugar + Projetos agrupados:** visão consolidada de espaço ocupado, contagem de objetos e agrupamento inteligente por projetos (via `projects.json` + detecção automática por prefixo).
@@ -18,7 +18,7 @@ Construído em **HTML, CSS e JavaScript puro** com uma ponte Node.js **zero-depe
 - **Deep Links na URL + Navegação por Setas + `⌘K` Command Palette:** URL sincronizada com a pasta/projeto atual (F5 e Voltar/Avançar funcionam), setas `←`/`→` para revisar vídeos/imagens em sequência na gaveta lateral e Spotlight `⌘K` para pular para qualquer pasta, projeto, arquivo ou ação.
 - **Inspetor de Backups Compactados (`.zip`, `.tar.zst`, `.tar.gz`, `.tar`):** navegue na árvore interna de arquivos (via HTTP Range para `.zip` e stream para `.tar*`) e extraia **apenas 1 arquivo específico** em segundos sem precisar baixar backups de vários GB.
 - **Miniaturas e capas de vídeo automáticas:** busca capa irmã na pasta (`capa.jpg`), metadado embutido (`attached_pic`) ou quadro via `ffmpeg` com cache em disco.
-- **Segurança em primeiro lugar:** zero credenciais no navegador ou no Git; proteção por Nginx `auth_basic` (com `/s/` liberado apenas para entregas validadas por token) ou Basic Auth embutida.
+- **Segurança em primeiro lugar:** zero credenciais no navegador ou no Git; login próprio com contas por usuário (sessão em cookie HttpOnly, senhas com scrypt, limite de tentativas e bloqueio de CSRF), com `/s/` liberado apenas para entregas validadas por token; antes da v2.4 era Basic Auth embutida.
 
 ---
 
@@ -28,7 +28,7 @@ Construído em **HTML, CSS e JavaScript puro** com uma ponte Node.js **zero-depe
 Navegador (https://drive.seu-dominio.com)
    │
    ▼ Cloudflare Tunnel / Reverse Proxy HTTPS
-Nginx (127.0.0.1:3913 — Basic Auth + proxy_request_buffering off)
+Nginx (127.0.0.1:3913 — proxy_request_buffering off; login feito pelo próprio Garage Drive)
    │
    ▼
 Garage Drive (server.mjs em 127.0.0.1:3912 — Node.js puro + FFmpeg)
@@ -161,9 +161,11 @@ curl -fsS http://127.0.0.1:3912/api/health
 
 ---
 
-## Parte 3 — Expor com domínio seguro (Nginx + Basic Auth + Cloudflare Tunnel)
+## Parte 3 — Expor com domínio seguro (Nginx + Cloudflare Tunnel)
 
-### 3.1 Criar senha de acesso e configurar Nginx
+> **v2.4:** o acesso é feito pela tela `/login` do próprio Garage Drive. Defina `DRIVE_ADMIN_USER` e `DRIVE_ADMIN_PASS` no `.env` antes do 1º start (o admin é criado e a senha vira hash em `users.json`). **Não** coloque `auth_basic` no Nginx — ele bloquearia a tela de login. Veja a seção *Usuários, Meu Espaço e Compartilhamento*.
+
+### 3.1 Configurar Nginx (sem auth_basic)
 ```bash
 sudo htpasswd -c /etc/nginx/htpasswd_drive seu_usuario
 sudo chown root:www-data /etc/nginx/htpasswd_drive
@@ -192,7 +194,17 @@ sudo cloudflared tunnel route dns <SEU_TUNNEL_ID> drive.seu-dominio.com
 sudo systemctl restart cloudflared
 ```
 
-Pronto! Acesse `https://drive.seu-dominio.com` com seu usuário e senha.
+Pronto! Acesse `https://drive.seu-dominio.com`, entre com o administrador definido no `.env` e cadastre as demais pessoas em **Gerenciar usuários**.
+
+## Usuários, Meu Espaço e Compartilhamento (v2.4)
+
+- **Tela de login própria** (`/login`): animação à esquerda, acesso à direita, aba **Criar conta**.
+- **Cadastro público** controlado por `DRIVE_SIGNUP_MODE`: `approval` (padrão: a conta fica pendente até o admin aprovar), `open` (entra direto) ou `closed` (só o admin cria).
+- **Administrador:** vê todos os buckets e projetos, aprova, desativa, promove, redefine senha e remove usuários pelo menu do avatar → *Gerenciar usuários*.
+- **Usuário comum:** vê apenas o **próprio espaço** (`s3://drive-users/<usuario>/`, configurável em `DRIVE_USERS_BUCKET`) e as pastas que compartilharam com ele. O servidor valida a permissão em todas as rotas (leitura, upload, mover, excluir, zip, links `/s/`, review e inspetor de backups).
+- **Compartilhar com pessoas:** em qualquer pasta do seu espaço, botão *Compartilhar com pessoas* → escolha quem e se a pessoa **pode ver e baixar** ou **pode editar e enviar**. Quem recebe vê a pasta em *Compartilhados comigo*, sem sair do próprio ambiente. Quem recebeu não pode repassar a pasta.
+- Estado salvo em `DRIVE_DATA_DIR`: `users.json`, `sessions.json` (só o hash do token) e `grants.json`, todos com `chmod 600`.
+- Favoritos e árvore expandida ficam separados por usuário no navegador.
 
 ---
 
@@ -219,7 +231,7 @@ node server.mjs
 
 ## Prompt pronto para IA instalar tudo do zero
 
-Quer deixar uma IA (Claude Code, Codex, Gemini CLI ou Antigravity) instalar o **Garage S3 + Garage Drive + Nginx + Basic Auth + Cloudflare Tunnel** no seu servidor Linux automaticamente? Copie o prompt em [INSTALL_PROMPT.md](INSTALL_PROMPT.md) ou abaixo:
+Quer deixar uma IA (Claude Code, Codex, Gemini CLI ou Antigravity) instalar o **Garage S3 + Garage Drive + Nginx + Cloudflare Tunnel** no seu servidor Linux automaticamente? Copie o prompt em [INSTALL_PROMPT.md](INSTALL_PROMPT.md) ou abaixo:
 
 ```markdown
 Quero instalar do zero no meu servidor Ubuntu/Debian o **Garage S3** + o painel web **Garage Drive** (https://github.com/rogerin/garage-drive) para usar como meu Google Drive próprio.
@@ -229,7 +241,7 @@ Quero instalar do zero no meu servidor Ubuntu/Debian o **Garage S3** + o painel 
 - **Disco de dados do Garage:** /mnt/storage/garage/data (capacidade: ex. 500G)
 - **Domínio da API S3:** s3.SEU-DOMINIO.com
 - **Domínio do Drive Web:** drive.SEU-DOMINIO.com
-- **Usuário de login do painel Web:** admin (gere uma senha forte e me entregue no final)
+- **Administrador do painel Web:** admin (gere uma senha forte, coloque em `DRIVE_ADMIN_PASS` e me entregue no final)
 - **Publicação externa:** Cloudflare Tunnel (já autenticado em /etc/cloudflared) OU Nginx + Certbot HTTPS
 
 ### Passo a passo que você deve executar com segurança
@@ -245,12 +257,11 @@ Quero instalar do zero no meu servidor Ubuntu/Debian o **Garage S3** + o painel 
    - Crie `/etc/garage-drive/garage-drive.env` (`chmod 600`, dono `garage:garage`) apontando `GARAGE_ENDPOINT=http://127.0.0.1:3900`, `GARAGE_PUBLIC_ENDPOINT=https://s3.SEU-DOMINIO.com`, `DRIVE_PORT=3912` e `DRIVE_THUMB_CACHE_DIR=/var/cache/garage-drive-thumbs`.
    - Instale e ative `/etc/systemd/system/garage-drive.service` e valide `http://127.0.0.1:3912/api/health`.
 5. **Nginx + Autenticação + Domínio:**
-   - Crie `/etc/nginx/htpasswd_drive` (`chmod 640`, `root:www-data`) ou reutilize o htpasswd existente do Garage.
-   - Configure `/etc/nginx/sites-available/garage-drive` na porta `127.0.0.1:3913` com `auth_basic`, `client_max_body_size 0`, `proxy_request_buffering off` e `proxy_buffering off`, valide `nginx -t` e recarregue o Nginx.
+   - Configure `/etc/nginx/sites-available/garage-drive` na porta `127.0.0.1:3913` **sem** `auth_basic` (o login é do próprio Garage Drive), com `client_max_body_size 0`, `proxy_request_buffering off` e `proxy_buffering off`, valide `nginx -t` e recarregue o Nginx.
    - Adicione `drive.SEU-DOMINIO.com -> http://127.0.0.1:3913` (e `s3.SEU-DOMINIO.com -> http://127.0.0.1:3900` se ainda não existir) no `/etc/cloudflared/config.yml`, registre o DNS com `cloudflared tunnel route dns` e reinicie o `cloudflared`.
 6. **Validação ponta a ponta obrigatória:**
-   - Teste `https://drive.SEU-DOMINIO.com` sem senha (deve retornar `401 Unauthorized`).
-   - Teste com senha: `GET /api/overview`, upload de teste, geração de link temporário 24h, e remova o arquivo de teste ao final.
+   - Teste `https://drive.SEU-DOMINIO.com` sem sessão (deve redirecionar para `/login`) e `GET /api/overview` sem sessão (deve retornar `401`).
+   - Entre com o admin e teste: `GET /api/overview`, upload de teste, geração de link temporário 24h, e remova o arquivo de teste ao final.
    - Me entregue um resumo com URLs, status dos serviços e comandos de manutenção.
 ```
 

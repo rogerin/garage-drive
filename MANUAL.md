@@ -1,4 +1,4 @@
-# Manual de Uso — Garage Drive (v2.0)
+# Manual de Uso — Garage Drive (v2.4)
 
 Guia prático completo para aproveitar todos os recursos de produtividade do **Garage Drive**.
 
@@ -95,3 +95,16 @@ Transforme cada link `/s/:code` e a gaveta lateral do Drive em uma sala completa
 
 - **Onboarding automático:** no primeiro acesso ao painel, o **Tour Guiado com Spotlight** abre automaticamente apresentando o propósito da plataforma e iluminando cada recurso passo a passo (navegação por setas `←`/`→` ou `Esc` para pular).
 - **Botão `? Como usar`:** sempre visível no topo direito do painel (e também nas páginas públicas `/s/:code`) para refazer o tour guiado ou abrir o **Guia Rápido & Atalhos** sem sair da tela.
+
+---
+
+## 9. Login, Meu Espaço e Compartilhamento com Pessoas (v2.4)
+
+1. **Entrar e criar conta:** acesse o endereço do Drive e use a tela de login. Quem ainda não tem acesso clica em **Criar conta**; a conta fica *aguardando aprovação* até o administrador liberar (ou entra direto, se o cadastro estiver aberto).
+2. **Minhas Pastas:** cada pessoa tem um espaço só dela. Só você vê o que está ali, a não ser que compartilhe uma pasta. Uploads, novas pastas e o `⌘V` vão para o seu espaço por padrão.
+3. **Compartilhar com pessoas:** abra uma pasta do seu espaço e clique em **Compartilhar com pessoas** (ou no ícone de pessoa no cartão da pasta). Escolha quem e a permissão:
+   - **Pode ver e baixar:** a pessoa abre, baixa e comenta;
+   - **Pode editar e enviar:** a pessoa também sobe, move e exclui arquivos dentro da pasta.
+4. **Compartilhados comigo:** as pastas que outras pessoas abriram para você aparecem na barra lateral, cada uma com o nome de quem compartilhou. Você continua no seu ambiente: favoritos e pastas abertas são só seus.
+5. **Menu do avatar (canto inferior esquerdo):** *Pastas que compartilhei* (remover acessos ou sair de uma pasta recebida), *Trocar senha* e *Sair*.
+6. **Administrador:** vê todos os buckets e projetos e usa *Gerenciar usuários* para aprovar cadastros, adicionar pessoas (a senha inicial é copiada para enviar), desativar, tornar admin, redefinir senha ou excluir o acesso. Excluir um usuário não apaga os arquivos do espaço dele.
