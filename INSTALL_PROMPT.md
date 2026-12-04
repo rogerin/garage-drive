@@ -38,6 +38,7 @@ Quero instalar do zero no meu servidor Ubuntu/Debian o **Garage S3** + o painel 
    - Crie `/var/cache/garage-drive-thumbs` (dono `garage:garage`), instale `/opt/garage-drive/deploy/garage-drive.service` em `/etc/systemd/system/`, ative com `systemctl enable --now garage-drive` e valide `curl -fsS http://127.0.0.1:3912/api/health`.
 5. **Nginx + Cloudflare Tunnel:**
    - Gere uma senha forte para o admin, grave em `DRIVE_ADMIN_PASS` e confirme no log do serviço que o administrador foi criado.
+   - (Opcional) Se eu fornecer um cliente OAuth do Google do tipo *Aplicativo da Web*, grave `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET` no `.env` e confirme que o URI `https://drive.SEU-DOMINIO.com/api/auth/google/callback` está autorizado no cliente.
    - Instale `/opt/garage-drive/deploy/nginx-drive.conf` em `/etc/nginx/sites-available/garage-drive` apontando para `127.0.0.1:3912`, com `server_name drive.SEU-DOMINIO.com`, `client_max_body_size 0`, `proxy_request_buffering off` e `proxy_buffering off`, ative o symlink e valide `sudo nginx -t && sudo systemctl reload nginx`.
    - Adicione a rota `drive.SEU-DOMINIO.com -> http://127.0.0.1:3913` (e `s3.SEU-DOMINIO.com -> http://127.0.0.1:3900` se necessário) no `/etc/cloudflared/config.yml`, crie o DNS com `sudo cloudflared tunnel route dns <TUNNEL_ID> drive.SEU-DOMINIO.com` e reinicie `cloudflared`.
 6. **Validação final obrigatória:**

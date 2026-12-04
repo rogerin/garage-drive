@@ -10,8 +10,32 @@
 import {
   addFileReviewCommentApi,
   changeOwnPassword,
+  createGoogleImport,
+  fetchFullText,
+  fetchObjectArrayBuffer,
+  fetchSmtpSettings,
+  fetchTeamReport,
+  saveSmtpSettings,
+  saveTextFile,
+  sendSmtpTest,
+  sendTeamNotification,
+  updatePreferences,
+  createGoogleSync,
+  fetchAiSummary,
+  fetchPickerConfig,
+  fetchPushConfig,
+  generateAiSummary,
+  publishToYouTube,
+  sendTestPush,
+  subscribePush,
   createGrant,
   createUserAdmin,
+  deleteGoogleSync,
+  disconnectGoogle,
+  fetchGoogleFolders,
+  fetchGoogleStatus,
+  runGoogleSync,
+  updateGoogleSync,
   deleteUserAdmin,
   fetchAdminUsers,
   fetchGrants,
@@ -43,7 +67,7 @@ import {
   triggerStreamingZipDownload,
   uploadFileWithProgress,
 } from './api.js';
-import { CATEGORY_LABELS, categoryIconSvg, escapeHtml, folderIconSvg, formatBytes, formatMediaTimestamp, formatNumber, getExtension } from './format.js';
+import { CATEGORY_LABELS, categoryIconSvg, escapeHtml, folderIconSvg, formatBytes, formatDate, formatMediaTimestamp, formatNumber, formatRelativeDate, getExtension } from './format.js';
 import {
   buildProjectTree,
   findProjectTreeNode,
@@ -121,6 +145,8 @@ function scopeStorageToUser(username) {
 
 const state = {
   me: null,
+  integrations: {},
+  youtubeFile: null,
   overview: null,
   shares: [],
   nav: {
@@ -377,6 +403,7 @@ function applyStateFromHash() {
       state.nav.projectId = null;
     }
 
+    state.pendingFileKey = p.get('file') || null;
     state.typeFilter = p.get('type') || 'all';
     state.reviewFilter = p.get('review') || 'all';
     state.search = p.get('q') || '';
@@ -405,6 +432,11 @@ async function loadOverview(forceRefresh = false) {
     setConnectionState('success', 'Online • Garage S3');
     populateBucketSelects();
     renderAll();
+    if (state.pendingFileKey && state.nav.bucket) {
+      const key = state.pendingFileKey;
+      state.pendingFileKey = null;
+      selectFile(state.nav.bucket, key);
+    }
     if (!forceRefresh) {
       maybeAutoStartTour({ onOpenQuickGuide: () => openModal('modal-help') });
     }
@@ -688,6 +720,7 @@ function renderUserChip() {
   document.getElementById('user-avatar').textContent = getInitials(state.me.name);
   document.getElementById('user-name').textContent = state.me.name;
   document.getElementById('user-role').textContent = isAdminUser() ? `Administrador • @${state.me.username}` : `@${state.me.username}`;
+  document.getElementById('btn-open-password').textContent = state.me.hasPassword === false ? 'Criar senha' : 'Trocar senha';
 }
 
 function renderWorkspaceNav() {
@@ -1228,6 +1261,7 @@ async function selectFile(bucket, key) {
   const isTextLike = file.category === 'code' || ['csv', 'tsv', 'txt', 'md', 'json'].includes(ext);
 
   renderPreviewDrawer(file, el, null, navInfo);
+  decorateDrawerIntegrations(file);
   refreshDrawerReviewUi(0);
   bindDrawerMediaTimeline(0);
 
@@ -1263,9 +1297,11 @@ async function selectFile(bucket, key) {
       const text = await fetchTextPreview(file.bucket, file.key);
       if (state.selectedFile && state.selectedFile.bucket === file.bucket && state.selectedFile.key === file.key) {
         renderPreviewDrawer(file, el, text, getPreviewNavInfo(file));
+        decorateDrawerIntegrations(file);
       }
     } catch (err) {
       renderPreviewDrawer(file, el, `Erro ao carregar prévia: ${err.message}`, getPreviewNavInfo(file));
+      decorateDrawerIntegrations(file);
     }
   }
 }
@@ -1688,6 +1724,11 @@ function bindEvents() {
       openSharesTab();
     } else {
       renderAll();
+      if (state.pendingFileKey && state.nav.bucket && state.overview) {
+        const key = state.pendingFileKey;
+        state.pendingFileKey = null;
+        selectFile(state.nav.bucket, key);
+      }
     }
   });
 
@@ -2803,8 +2844,12 @@ function bindAccountEvents() {
   document.getElementById('btn-open-password').addEventListener('click', () => {
     closeMenu();
     document.getElementById('form-password').reset();
+    const hasPassword = state.me.hasPassword !== false;
+    document.getElementById('pw-current-field').classList.toggle('hidden', !hasPassword);
+    document.getElementById('pw-current').required = hasPassword;
+    document.getElementById('modal-password-title').textContent = hasPassword ? 'Trocar senha' : 'Criar senha';
     openModal('modal-password');
-    document.getElementById('pw-current').focus();
+    document.getElementById(hasPassword ? 'pw-current' : 'pw-new').focus();
   });
   document.getElementById('btn-open-my-shares').addEventListener('click', () => {
     closeMenu();
@@ -2823,6 +2868,8 @@ function bindAccountEvents() {
       await changeOwnPassword(document.getElementById('pw-current').value, document.getElementById('pw-new').value);
       closeModal('modal-password');
       toast('Senha alterada com sucesso.', 'success');
+      state.me.hasPassword = true;
+      renderUserChip();
     } catch (err) {
       toast(err.message, 'error');
     }
@@ -2842,15 +2889,20 @@ function bindAccountEvents() {
     const username = document.getElementById('new-user-username').value.trim();
     const password = document.getElementById('new-user-password').value;
     try {
-      await createUserAdmin({
+      const created = await createUserAdmin({
         name: document.getElementById('new-user-name').value.trim(),
         username,
         email: document.getElementById('new-user-email').value.trim(),
         password,
         role: document.getElementById('new-user-admin').checked ? 'admin' : 'user',
+        sendInvite: document.getElementById('new-user-invite').checked,
       });
-      await copyText(`Usuário: ${username}\nSenha: ${password}\nAcesso: ${window.location.origin}/login`, 'Dados de acesso');
-      toast(`Usuário @${username} criado. Os dados de acesso foram copiados.`, 'success');
+      if (created.inviteSent) {
+        toast(`Usuário @${username} criado e convite enviado para ${created.user.email}.`, 'success');
+      } else {
+        await copyText(`Usuário: ${username}\nSenha: ${password}\nAcesso: ${window.location.origin}/login`, 'Dados de acesso');
+        toast(`Usuário @${username} criado. Os dados de acesso foram copiados${created.inviteError ? ` (convite não enviado: ${created.inviteError})` : ''}.`, created.inviteError ? 'error' : 'success');
+      }
       document.getElementById('form-new-user').reset();
       document.getElementById('new-user-details').open = false;
       renderUsersPanel();
@@ -2954,18 +3006,993 @@ function bindAccountEvents() {
   }, true);
 }
 
+// ---------------------------------------------------------------------------
+// Google Drive: conexão da conta e sincronizações (Google Drive -> Garage)
+// ---------------------------------------------------------------------------
+const GOOGLE_ROOTS = [
+  { id: 'root', name: 'Meu Drive' },
+  { id: 'shared', name: 'Compartilhados comigo' },
+  { id: 'drives', name: 'Drives compartilhados' },
+];
+const GOOGLE_RETURN_MESSAGES = {
+  connected: ['Google Drive conectado.', 'success'],
+  youtube: ['YouTube conectado. Abra um vídeo e use “Publicar no YouTube”.', 'success'],
+  'no-youtube-scope': ['Para publicar, marque a permissão de envio de vídeos ao YouTube na tela do Google.', 'error'],
+  cancelled: ['Conexão com o Google cancelada.', 'info'],
+  expired: ['A conexão com o Google expirou. Tente de novo.', 'error'],
+  failed: ['Não foi possível conectar ao Google. Tente de novo.', 'error'],
+  disabled: ['A integração com o Google não está configurada neste servidor.', 'error'],
+  'no-scope': ['Para sincronizar, marque a permissão de acesso ao Google Drive na tela do Google.', 'error'],
+  'no-refresh': ['O Google não liberou acesso contínuo. Remova o app em myaccount.google.com/permissions e conecte de novo.', 'error'],
+};
+const googleState = { status: null, trail: [GOOGLE_ROOTS[0]], picked: null, pickerItems: null, prefixTouched: false, pollTimer: null, wasRunning: false };
+
+function isGoogleModalOpen() {
+  return !document.getElementById('modal-google').classList.contains('hidden');
+}
+
+async function openGoogleModal() {
+  openModal('modal-google');
+  document.getElementById('google-connection').innerHTML = `<p class="modal-hint">Carregando…</p>`;
+  document.getElementById('google-syncs').innerHTML = '';
+  await refreshGoogleStatus();
+}
+
+async function refreshGoogleStatus() {
+  clearTimeout(googleState.pollTimer);
+  try {
+    googleState.status = await fetchGoogleStatus();
+  } catch (err) {
+    document.getElementById('google-connection').innerHTML = `<p class="modal-hint">${escapeHtml(err.message)}</p>`;
+    return;
+  }
+  renderGoogleConnection();
+  renderGoogleSyncs();
+  renderYouTubePanel();
+  const conn = googleState.status.connection;
+  state.integrations.googleDrive = Boolean(conn?.drive && conn.status === 'ok');
+  state.integrations.youtube = Boolean(conn?.youtube && conn.status === 'ok');
+  document.getElementById('btn-open-picker').classList.toggle('hidden', !googleState.status.pickerEnabled);
+
+  const running = googleState.status.syncs.some((s) => s.progress) || (googleState.status.youtubeJobs || []).some((j) => j.status === 'queued' || j.status === 'uploading');
+  if (googleState.wasRunning && !running) loadOverview(false);
+  googleState.wasRunning = running;
+  if (running && isGoogleModalOpen()) googleState.pollTimer = setTimeout(refreshGoogleStatus, 2500);
+}
+
+function renderGoogleConnection() {
+  const s = googleState.status;
+  const box = document.getElementById('google-connection');
+  const newSync = document.getElementById('google-new-sync');
+  const usable = s.enabled && s.connected && s.connection.status === 'ok' && s.connection.drive;
+  newSync.classList.toggle('hidden', !usable);
+
+  if (!s.enabled) {
+    box.innerHTML = `<p class="modal-hint">A integração com o Google ainda não foi configurada neste servidor. Peça ao administrador para definir GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET.</p>`;
+    return;
+  }
+  const connectBtn = (label) => `<a class="btn-primary-navy" href="/api/auth/google/start?mode=drive">${label}</a>`;
+  if (!s.connected) {
+    box.innerHTML = `
+      <div class="google-card">
+        <div class="google-card-main">
+          <strong>Conecte sua conta do Google</strong>
+          <span>Escolha pastas do seu Google Drive para copiar para o seu espaço aqui. O acesso é somente leitura: nada é alterado no Google Drive.</span>
+        </div>
+        ${connectBtn('Conectar Google Drive')}
+      </div>`;
+    return;
+  }
+  const c = s.connection;
+  if (c.status === 'ok' && !c.drive) {
+    box.innerHTML = `
+      <div class="google-card">
+        <div class="google-card-main">
+          <strong>Conecte o Google Drive</strong>
+          <span>${escapeHtml(c.email)} já está ligado ao YouTube. Autorize também o Google Drive (somente leitura) para sincronizar pastas.</span>
+        </div>
+        ${connectBtn('Conectar Google Drive')}
+      </div>`;
+    return;
+  }
+  if (c.status !== 'ok') {
+    box.innerHTML = `
+      <div class="google-card attention">
+        <div class="google-card-main">
+          <strong>Acesso ao Google Drive expirou</strong>
+          <span>${escapeHtml(c.email)} • as sincronizações estão pausadas até você conectar de novo.</span>
+        </div>
+        ${connectBtn('Reconectar')}
+      </div>`;
+    return;
+  }
+  box.innerHTML = `
+    <div class="google-card ok">
+      <div class="google-card-main">
+        <strong>Conectado como ${escapeHtml(c.email)}</strong>
+        <span>Desde ${escapeHtml(formatDate(c.connectedAt))}${s.loginLinked ? ' • também entra com Google na tela de login' : ''}</span>
+      </div>
+      <button class="btn-secondary" data-google-action="disconnect" type="button">Desconectar</button>
+    </div>`;
+}
+
+function describeGoogleSync(sync) {
+  const p = sync.progress;
+  if (p) {
+    if (p.phase === 'queued') return 'Na fila para sincronizar…';
+    if (p.phase === 'scan') return `Lendo o Google Drive… ${formatNumber(p.total)} arquivo(s) encontrados`;
+    return `Copiando ${formatNumber(p.done)} de ${formatNumber(p.total)} • ${formatBytes(p.bytes)}${p.failed ? ` • ${p.failed} com erro` : ''}`;
+  }
+  const r = sync.lastRun;
+  if (!r) return 'Ainda não sincronizada';
+  if (r.status === 'error') return `Falhou ${formatRelativeDate(r.finishedAt)}: ${r.error}`;
+  const parts = [`${formatNumber(r.copied)} copiado(s)`, `${formatNumber(r.skipped)} sem mudança`];
+  if (r.failed) parts.push(`${formatNumber(r.failed)} com erro`);
+  return `Última sincronização ${formatRelativeDate(r.finishedAt)}: ${parts.join(', ')}${r.copied ? ` (${formatBytes(r.bytes)})` : ''}`;
+}
+
+function renderGoogleSyncs() {
+  const s = googleState.status;
+  const box = document.getElementById('google-syncs');
+  if (!s.enabled || !s.connected || s.syncs.length === 0) {
+    box.innerHTML = s.enabled && s.connected ? `<p class="modal-hint">Nenhuma pasta sincronizada ainda. Use “Nova sincronização” abaixo.</p>` : '';
+    return;
+  }
+  const autoHint = s.autoSyncMinutes > 0 ? `a cada ${s.autoSyncMinutes >= 60 ? `${Math.round(s.autoSyncMinutes / 60)} h` : `${s.autoSyncMinutes} min`}` : 'desativada no servidor';
+  box.innerHTML = `<span class="field-label">Pastas sincronizadas</span>${s.syncs
+    .map((sync) => {
+      const failedList = !sync.progress && sync.lastRun?.errors?.length
+        ? `<details class="gsync-errors"><summary>Ver arquivos com erro</summary><ul>${sync.lastRun.errors.map((e) => `<li><strong>${escapeHtml(e.file)}</strong>: ${escapeHtml(e.error)}</li>`).join('')}</ul></details>`
+        : '';
+      const pillClass = sync.progress ? ' running' : sync.lastRun?.status === 'error' ? ' error' : sync.lastRun?.status === 'partial' ? ' partial' : '';
+      return `
+        <div class="grant-row gsync-row">
+          <div class="grant-row-main">
+            <div class="grant-row-title">${sync.oneShot ? '<span class="perm-pill">Importação</span> ' : ''}${escapeHtml(sync.driveFolderName)} → ${escapeHtml(sync.prefix.replace(/\/+$/, '').split('/').pop() || sync.bucket)}</div>
+            <div class="grant-row-sub">s3://${escapeHtml(sync.bucket)}/${escapeHtml(sync.prefix)}</div>
+            <div class="gsync-status${pillClass}">${escapeHtml(describeGoogleSync(sync))}</div>
+            ${failedList}
+          </div>
+          ${sync.oneShot ? '' : `<label class="checkbox-inline gsync-auto" title="Sincronizar automaticamente ${autoHint}">
+            <input type="checkbox" data-gsync-auto="${escapeHtml(sync.id)}" ${sync.autoSync ? 'checked' : ''} /> Automática
+          </label>`}
+          <button class="btn-secondary" data-gsync-open="${escapeHtml(sync.id)}" type="button">Abrir</button>
+          <button class="btn-secondary" data-gsync-run="${escapeHtml(sync.id)}" type="button" ${sync.progress ? 'disabled' : ''}>${sync.oneShot ? 'Importar de novo' : 'Sincronizar agora'}</button>
+          <button class="btn-link-danger" data-gsync-delete="${escapeHtml(sync.id)}" type="button">Remover</button>
+        </div>`;
+    })
+    .join('')}`;
+  document.getElementById('gsync-auto-label').textContent = `Sincronizar automaticamente (${autoHint})`;
+}
+
+function fillGoogleSyncBuckets() {
+  const select = document.getElementById('gsync-bucket');
+  const home = getHome();
+  const names = isAdminUser() ? (state.overview?.buckets || []).map((b) => b.name) : home ? [home.bucket] : [];
+  select.innerHTML = names.map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');
+  if (home && names.includes(home.bucket)) select.value = home.bucket;
+}
+
+function suggestGoogleSyncPrefix() {
+  if (googleState.prefixTouched || !googleState.picked) return;
+  const home = getHome();
+  const folder = googleState.picked.name.replace(/[\\/]/g, '-');
+  const bucket = document.getElementById('gsync-bucket').value;
+  const base = home && bucket === home.bucket ? home.prefix : '';
+  document.getElementById('gsync-prefix').value = `${base}Google Drive/${folder}/`;
+}
+
+async function loadGoogleFolders() {
+  const current = googleState.trail[googleState.trail.length - 1];
+  const rootId = googleState.trail[0].id;
+  document.getElementById('gdrive-crumbs').innerHTML = `
+    <div class="gdrive-roots">${GOOGLE_ROOTS.map((r) => `<button type="button" class="gdrive-root${r.id === rootId ? ' active' : ''}" data-gdrive-root="${r.id}">${escapeHtml(r.name)}</button>`).join('')}</div>
+    ${googleState.trail.length > 1 ? `<div class="gdrive-path">${googleState.trail.map((t, i) => `<button type="button" data-gdrive-crumb="${i}">${escapeHtml(t.name)}</button>`).join('<span aria-hidden="true">›</span>')}</div>` : ''}`;
+
+  // "Compartilhados comigo" e "Drives compartilhados" são só listas: é preciso entrar em uma pasta
+  googleState.pickerItems = null;
+  document.getElementById('btn-create-gsync').textContent = 'Sincronizar esta pasta';
+  document.getElementById('gsync-auto').closest('label').classList.remove('hidden');
+  googleState.picked = ['shared', 'drives'].includes(current.id) ? null : current;
+  document.getElementById('btn-create-gsync').disabled = !googleState.picked;
+  document.getElementById('gdrive-picked').innerHTML = googleState.picked
+    ? `Pasta escolhida: <strong>${escapeHtml(googleState.picked.name)}</strong> (com todas as subpastas). Clique em uma subpasta para escolher só ela.`
+    : 'Entre em uma pasta para escolher o que sincronizar.';
+  suggestGoogleSyncPrefix();
+
+  const list = document.getElementById('gdrive-folders');
+  list.innerHTML = `<div class="people-empty">Carregando pastas…</div>`;
+  try {
+    const { folders } = await fetchGoogleFolders(current.id);
+    list.innerHTML = folders.length
+      ? folders.map((f) => `<button type="button" class="gdrive-folder" data-gdrive-folder="${escapeHtml(f.id)}" data-gdrive-name="${escapeHtml(f.name)}">${folderIconSvg(16)}<span>${escapeHtml(f.name)}</span></button>`).join('')
+      : `<div class="people-empty">Nenhuma subpasta aqui.</div>`;
+  } catch (err) {
+    list.innerHTML = `<div class="people-empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function bindGoogleEvents() {
+  document.getElementById('btn-open-google').addEventListener('click', () => {
+    document.getElementById('user-menu').classList.add('hidden');
+    openGoogleModal();
+  });
+
+  document.getElementById('google-new-sync').addEventListener('toggle', (e) => {
+    if (!e.target.open) return;
+    googleState.trail = [GOOGLE_ROOTS[0]];
+    googleState.prefixTouched = false;
+    fillGoogleSyncBuckets();
+    loadGoogleFolders();
+  });
+  document.getElementById('gsync-prefix').addEventListener('input', () => {
+    googleState.prefixTouched = true;
+  });
+  document.getElementById('gsync-bucket').addEventListener('change', suggestGoogleSyncPrefix);
+
+  document.getElementById('form-google-sync').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!googleState.picked) return;
+    const btn = document.getElementById('btn-create-gsync');
+    btn.disabled = true;
+    try {
+      const bucket = document.getElementById('gsync-bucket').value;
+      const prefix = document.getElementById('gsync-prefix').value.trim();
+      if (googleState.pickerItems) {
+        await createGoogleImport({ items: googleState.pickerItems.map(({ id, name }) => ({ id, name })), bucket, prefix });
+        toast('Importação iniciada.', 'success');
+      } else {
+        await createGoogleSync({ driveFolderId: googleState.picked.id, bucket, prefix, autoSync: document.getElementById('gsync-auto').checked });
+        toast('Sincronização criada. A primeira cópia já começou.', 'success');
+      }
+      document.getElementById('google-new-sync').open = false;
+      await refreshGoogleStatus();
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      btn.disabled = !googleState.picked;
+    }
+  });
+
+  document.getElementById('modal-google').addEventListener('click', async (e) => {
+    const root = e.target.closest('[data-gdrive-root]');
+    const crumb = e.target.closest('[data-gdrive-crumb]');
+    const folder = e.target.closest('[data-gdrive-folder]');
+    if (root || crumb || folder) {
+      if (root) googleState.trail = [GOOGLE_ROOTS.find((r) => r.id === root.dataset.gdriveRoot)];
+      if (crumb) googleState.trail = googleState.trail.slice(0, Number(crumb.dataset.gdriveCrumb) + 1);
+      if (folder) googleState.trail.push({ id: folder.dataset.gdriveFolder, name: folder.dataset.gdriveName });
+      googleState.prefixTouched = false;
+      loadGoogleFolders();
+      return;
+    }
+
+    const openBtn = e.target.closest('[data-gsync-open]');
+    if (openBtn) {
+      const sync = googleState.status.syncs.find((s) => s.id === openBtn.dataset.gsyncOpen);
+      closeModal('modal-google');
+      if (sync) navigateTo({ mode: 'bucket', bucket: sync.bucket, prefix: sync.prefix });
+      return;
+    }
+
+    try {
+      if (e.target.closest('[data-google-action="disconnect"]')) {
+        await disconnectGoogle();
+        toast('Google Drive desconectado. As sincronizações ficam pausadas.', 'success');
+      } else if (e.target.closest('[data-gsync-run]')) {
+        await runGoogleSync(e.target.closest('[data-gsync-run]').dataset.gsyncRun);
+        toast('Sincronização iniciada.', 'success');
+      } else if (e.target.closest('[data-gsync-delete]')) {
+        await deleteGoogleSync(e.target.closest('[data-gsync-delete]').dataset.gsyncDelete);
+        toast('Sincronização removida. Os arquivos já copiados continuam aqui.', 'success');
+      } else {
+        return;
+      }
+      await refreshGoogleStatus();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('google-syncs').addEventListener('change', async (e) => {
+    const toggle = e.target.closest('[data-gsync-auto]');
+    if (!toggle) return;
+    try {
+      await updateGoogleSync(toggle.dataset.gsyncAuto, { autoSync: toggle.checked });
+    } catch (err) {
+      toggle.checked = !toggle.checked;
+      toast(err.message, 'error');
+    }
+  });
+}
+
+// Volta do Google (/?google=...): avisa o resultado e reabre a janela do Google Drive
+function handleGoogleReturn() {
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get('google');
+  if (!code) return;
+  params.delete('google');
+  const qs = params.toString();
+  window.history.replaceState(null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`);
+  const [message, type] = GOOGLE_RETURN_MESSAGES[code] || GOOGLE_RETURN_MESSAGES.failed;
+  toast(message, type);
+  openGoogleModal();
+}
+
+// ---------------------------------------------------------------------------
+// Google Picker, YouTube, Resumo com IA (Gemini) e Notificações (Firebase)
+// ---------------------------------------------------------------------------
+function integrationOn(name) {
+  return Boolean(state.integrations?.[name]);
+}
+
+function loadScriptOnce(src) {
+  return new Promise((resolve, reject) => {
+    if (document.querySelector(`script[src="${src}"]`)) return resolve();
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error('Não foi possível carregar o script do Google.'));
+    document.head.appendChild(s);
+  });
+}
+
+async function openGooglePicker() {
+  try {
+    const cfg = await fetchPickerConfig();
+    await loadScriptOnce('https://apis.google.com/js/api.js');
+    await new Promise((resolve) => window.gapi.load('picker', resolve));
+    const { picker } = window.google;
+    const myDrive = new picker.DocsView(picker.ViewId.DOCS).setIncludeFolders(true).setSelectFolderEnabled(true).setParent('root');
+    const sharedDrives = new picker.DocsView(picker.ViewId.DOCS).setIncludeFolders(true).setSelectFolderEnabled(true).setEnableDrives(true);
+    const recent = new picker.DocsView(picker.ViewId.RECENTLY_PICKED);
+    new picker.PickerBuilder()
+      .setAppId(cfg.appId)
+      .setDeveloperKey(cfg.apiKey)
+      .setOAuthToken(cfg.accessToken)
+      .setLocale('pt-BR')
+      .addView(myDrive)
+      .addView(sharedDrives)
+      .addView(recent)
+      .enableFeature(picker.Feature.MULTISELECT_ENABLED)
+      .enableFeature(picker.Feature.SUPPORT_DRIVES)
+      .setCallback((data) => {
+        if (data.action !== picker.Action.PICKED) return;
+        const docs = (data.docs || []).map((d) => ({ id: d.id, name: d.name, folder: d.mimeType === 'application/vnd.google-apps.folder' }));
+        applyPickerSelection(docs);
+      })
+      .build()
+      .setVisible(true);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// Uma pasta só = vira sincronização contínua. Arquivos soltos ou várias pastas = importação única.
+function applyPickerSelection(docs) {
+  if (!docs.length) return;
+  googleState.prefixTouched = false;
+  if (docs.length === 1 && docs[0].folder) {
+    googleState.pickerItems = null;
+    googleState.trail = [GOOGLE_ROOTS[0], { id: docs[0].id, name: docs[0].name }];
+    loadGoogleFolders();
+    return;
+  }
+  googleState.pickerItems = docs;
+  googleState.picked = { id: '', name: docs.length === 1 ? docs[0].name.replace(/\.[^.]+$/, '') : 'Importação' };
+  document.getElementById('gdrive-picked').innerHTML = `Selecionados no Picker: <strong>${docs.map((d) => escapeHtml(d.name)).join(', ')}</strong>. Será uma importação única (sem sincronização automática).`;
+  document.getElementById('btn-create-gsync').textContent = `Importar ${docs.length} ${docs.length === 1 ? 'item' : 'itens'} agora`;
+  document.getElementById('btn-create-gsync').disabled = false;
+  document.getElementById('gsync-auto').closest('label').classList.add('hidden');
+  suggestGoogleSyncPrefix();
+}
+
+function renderYouTubePanel() {
+  const s = googleState.status;
+  const box = document.getElementById('youtube-connection');
+  const jobsBox = document.getElementById('youtube-jobs');
+  if (!s.enabled) {
+    box.innerHTML = '';
+    jobsBox.innerHTML = '';
+    return;
+  }
+  const on = s.connection?.youtube;
+  box.innerHTML = on
+    ? `<div class="google-card ok"><div class="google-card-main"><strong>YouTube conectado</strong><span>Abra um vídeo e use “Publicar no YouTube”. O envio sai direto do servidor, sem baixar no seu computador.</span></div></div>`
+    : `<div class="google-card"><div class="google-card-main"><strong>Publicar vídeos no YouTube</strong><span>Conecte o canal para enviar vídeos aprovados direto daqui (cota do YouTube: cerca de 6 envios por dia).</span></div><a class="btn-primary-navy" href="/api/auth/google/start?mode=youtube">Conectar YouTube</a></div>`;
+  const jobs = s.youtubeJobs || [];
+  jobsBox.innerHTML = jobs.length
+    ? `<span class="field-label">Envios recentes ao YouTube</span>${jobs
+        .map((j) => {
+          const pct = j.size ? Math.round((j.bytes / j.size) * 100) : 0;
+          const statusText = {
+            queued: 'Na fila…',
+            uploading: `Enviando ${pct}% • ${formatBytes(j.bytes)} de ${formatBytes(j.size)}`,
+            done: `Publicado ${formatRelativeDate(j.finishedAt)} • ${{ private: 'privado', unlisted: 'não listado', public: 'público' }[j.privacy]}`,
+            error: `Falhou: ${j.error}`,
+          }[j.status];
+          const cls = j.status === 'error' ? ' error' : j.status === 'done' ? '' : ' running';
+          return `
+            <div class="grant-row">
+              <div class="grant-row-main">
+                <div class="grant-row-title">${escapeHtml(j.title)}</div>
+                <div class="grant-row-sub">s3://${escapeHtml(j.bucket)}/${escapeHtml(j.key)}</div>
+                <div class="gsync-status${cls}">${escapeHtml(statusText)}</div>
+              </div>
+              ${j.url ? `<a class="btn-secondary" href="${escapeHtml(j.url)}" target="_blank" rel="noopener noreferrer">Abrir ↗</a>` : ''}
+            </div>`;
+        })
+        .join('')}`
+    : '';
+}
+
+function decorateDrawerIntegrations(file) {
+  const actions = document.getElementById('preview-actions');
+  const aiBox = document.getElementById('preview-ai');
+  actions.querySelectorAll('[data-integration-btn]').forEach((n) => n.remove());
+  aiBox.classList.add('hidden');
+  aiBox.innerHTML = '';
+  if (!file) return;
+
+  const buttons = [];
+  if (canEditFile(file)) buttons.push(`<button class="btn-primary-navy" data-integration-btn data-edit-file type="button">✎ Editar</button>`);
+  if (isAdminUser()) buttons.push(`<button class="btn-secondary" data-integration-btn data-notify-file type="button">Notificar time</button>`);
+  if (integrationOn('gemini')) buttons.push(`<button class="btn-secondary" data-integration-btn data-ai-summary type="button">✦ Resumo com IA</button>`);
+  if (file.category === 'video' && integrationOn('googleLogin')) buttons.push(`<button class="btn-secondary" data-integration-btn data-youtube-publish type="button">Publicar no YouTube</button>`);
+  if (buttons.length) actions.insertAdjacentHTML('afterbegin', buttons.join(''));
+  enhancePreview(file);
+
+  if (integrationOn('gemini')) {
+    const id = makeFileId(file.bucket, file.key);
+    fetchAiSummary(file.bucket, file.key)
+      .then(({ summary }) => {
+        if (summary && state.selectedFile && makeFileId(state.selectedFile.bucket, state.selectedFile.key) === id) renderAiSummary(summary);
+      })
+      .catch(() => {});
+  }
+}
+
+function renderAiSummary(summary, loading = false) {
+  const aiBox = document.getElementById('preview-ai');
+  aiBox.classList.remove('hidden');
+  if (loading) {
+    aiBox.innerHTML = `<div class="ai-head">✦ Resumo com IA</div><p class="modal-hint">Lendo o arquivo com o Gemini…</p>`;
+    return;
+  }
+  aiBox.innerHTML = `
+    <div class="ai-head">✦ Resumo com IA <span class="ai-model">${escapeHtml(summary.model || '')}</span></div>
+    <p class="ai-text">${escapeHtml(summary.summary)}</p>
+    ${summary.tags?.length ? `<div class="ai-tags">${summary.tags.map((t) => `<span>${escapeHtml(t)}</span>`).join('')}</div>` : ''}
+    ${summary.suggestedName ? `<div class="ai-suggest">Nome sugerido: <button class="link-inline" data-copy-text="${escapeHtml(summary.suggestedName)}" data-copy-label="Nome sugerido" type="button">${escapeHtml(summary.suggestedName)}</button></div>` : ''}
+  `;
+}
+
+async function runAiSummary(file) {
+  renderAiSummary(null, true);
+  try {
+    const { summary } = await generateAiSummary(file.bucket, file.key);
+    if (state.selectedFile?.key === file.key) renderAiSummary(summary);
+    return summary;
+  } catch (err) {
+    document.getElementById('preview-ai').innerHTML = `<div class="ai-head">✦ Resumo com IA</div><p class="modal-hint">${escapeHtml(err.message)}</p>`;
+    return null;
+  }
+}
+
+async function openYouTubeModal(file) {
+  if (!integrationOn('youtube')) {
+    toast('Conecte o YouTube no painel do Google primeiro.', 'info');
+    openGoogleModal();
+    return;
+  }
+  state.youtubeFile = file;
+  document.getElementById('form-youtube').reset();
+  document.getElementById('youtube-target').innerHTML = `Vídeo <strong>${escapeHtml(file.name)}</strong> (${formatBytes(file.size)}).`;
+  document.getElementById('yt-title').value = file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ').slice(0, 100);
+  document.getElementById('btn-yt-ai').classList.toggle('hidden', !integrationOn('gemini'));
+  openModal('modal-youtube');
+  document.getElementById('yt-title').focus();
+}
+
+// Notificações push: Firebase Cloud Messaging com service worker na raiz do site
+const FIREBASE_SDK = 'https://www.gstatic.com/firebasejs/10.12.5';
+async function enablePushNotifications() {
+  if (!('serviceWorker' in navigator) || !('Notification' in window)) {
+    toast('Este navegador não suporta notificações.', 'error');
+    return;
+  }
+  try {
+    const cfg = await fetchPushConfig();
+    if (!cfg.enabled) throw new Error('Notificações não configuradas neste servidor.');
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') throw new Error('Permissão de notificação negada no navegador.');
+    const registration = await navigator.serviceWorker.register('/firebase-messaging-sw.js');
+    const { initializeApp } = await import(`${FIREBASE_SDK}/firebase-app.js`);
+    const { getMessaging, getToken, onMessage } = await import(`${FIREBASE_SDK}/firebase-messaging.js`);
+    const messaging = getMessaging(initializeApp(cfg.firebase));
+    const token = await getToken(messaging, { vapidKey: cfg.vapidKey, serviceWorkerRegistration: registration });
+    await subscribePush(token);
+    onMessage(messaging, (payload) => toast(`${payload.notification?.title || 'Aviso'} — ${payload.notification?.body || ''}`, 'info'));
+    await sendTestPush();
+    document.getElementById('btn-enable-push').textContent = 'Notificações ativadas ✓';
+    try {
+      localStorage.setItem('gd-push-enabled', '1');
+    } catch {
+      // armazenamento indisponível
+    }
+    toast('Notificações ativadas neste navegador.', 'success');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function bindIntegrationEvents() {
+  const pushBtn = document.getElementById('btn-enable-push');
+  pushBtn.classList.toggle('hidden', !integrationOn('push'));
+  if (integrationOn('push') && 'Notification' in window && Notification.permission === 'granted') {
+    pushBtn.textContent = 'Notificações ativadas ✓';
+    // renova o token silenciosamente (o Firebase pode trocá-lo)
+    let wasOn = false;
+    try {
+      wasOn = localStorage.getItem('gd-push-enabled') === '1';
+    } catch {
+      // armazenamento indisponível
+    }
+    if (wasOn) enablePushNotifications().catch(() => {});
+  }
+  pushBtn.addEventListener('click', () => {
+    document.getElementById('user-menu').classList.add('hidden');
+    enablePushNotifications();
+  });
+
+  document.getElementById('btn-open-picker').addEventListener('click', openGooglePicker);
+
+  document.getElementById('preview-actions').addEventListener('click', (e) => {
+    const file = state.selectedFile;
+    if (!file) return;
+    if (e.target.closest('[data-ai-summary]')) runAiSummary(file);
+    if (e.target.closest('[data-youtube-publish]')) openYouTubeModal(file);
+  });
+
+  document.getElementById('btn-yt-ai').addEventListener('click', async (e) => {
+    const file = state.youtubeFile;
+    if (!file) return;
+    e.target.disabled = true;
+    e.target.textContent = 'Gerando…';
+    const summary = await runAiSummary(file);
+    if (summary) {
+      if (summary.youtubeTitle) document.getElementById('yt-title').value = summary.youtubeTitle;
+      document.getElementById('yt-description').value = summary.youtubeDescription || summary.summary;
+    }
+    e.target.disabled = false;
+    e.target.textContent = 'Sugerir com IA';
+  });
+
+  document.getElementById('form-youtube').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const file = state.youtubeFile;
+    try {
+      await publishToYouTube({
+        bucket: file.bucket,
+        key: file.key,
+        title: document.getElementById('yt-title').value.trim(),
+        description: document.getElementById('yt-description').value.trim(),
+        privacy: document.getElementById('yt-privacy').value,
+      });
+      closeModal('modal-youtube');
+      toast('Envio ao YouTube iniciado. Acompanhe em Google Drive e YouTube, no menu da conta.', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Painel do time, avisos diretos, SMTP, prévias ricas (md, docx, planilhas) e editor
+// ---------------------------------------------------------------------------
+const LIBS = {
+  marked: 'https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js',
+  purify: 'https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js',
+  mammoth: 'https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js',
+  xlsx: 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js',
+};
+const EDITABLE_EXT = new Set(['md', 'markdown', 'txt', 'csv', 'tsv', 'json', 'yml', 'yaml', 'xml', 'html', 'htm', 'css', 'js', 'mjs', 'ts', 'py', 'sql', 'sh', 'env', 'log', 'ini', 'toml']);
+const SHEET_EXT = new Set(['xlsx', 'xls', 'ods', 'csv', 'tsv']);
+const RICH_PREVIEW_MAX = 15 * 1024 * 1024;
+const REVIEW_LABELS = { pending: 'Em revisão', changes: 'Ajustes', approved: 'Aprovados', none: 'Sem revisão' };
+const teamState = { report: null, notifyFile: null };
+const editorState = { file: null, etag: '', dirty: false };
+const richPreviewCache = new Map();
+
+async function sanitizeHtml(html) {
+  await loadScriptOnce(LIBS.purify);
+  return window.DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
+}
+
+async function renderMarkdown(text) {
+  await loadScriptOnce(LIBS.marked);
+  return sanitizeHtml(window.marked.parse(text, { gfm: true, breaks: false }));
+}
+
+function fileDir(key) {
+  return key.includes('/') ? key.slice(0, key.lastIndexOf('/') + 1) : '';
+}
+
+function canEditFile(file) {
+  return EDITABLE_EXT.has(getExtension(file.key)) && file.size <= 5 * 1024 * 1024 && canWriteLocation(file.bucket, fileDir(file.key));
+}
+
+// Prévia rica no painel lateral: Markdown renderizado, Word (.docx) e planilhas (xlsx/xls/ods/csv)
+async function enhancePreview(file) {
+  const ext = getExtension(file.key);
+  const kind = ext === 'md' || ext === 'markdown' ? 'md' : ext === 'docx' ? 'docx' : SHEET_EXT.has(ext) ? 'sheet' : '';
+  if (!kind || file.size > RICH_PREVIEW_MAX) return;
+  const id = `${makeFileId(file.bucket, file.key)}|${file.etag || file.lastModified}`;
+  const stage = document.getElementById('preview-stage');
+  const stillHere = () => state.selectedFile && makeFileId(state.selectedFile.bucket, state.selectedFile.key) === makeFileId(file.bucket, file.key);
+  try {
+    let html = richPreviewCache.get(id);
+    if (!html) {
+      if (kind === 'md') {
+        const { text } = await fetchFullText(file.bucket, file.key);
+        html = `<div class="md-render">${await renderMarkdown(text)}</div>`;
+      } else if (kind === 'docx') {
+        await loadScriptOnce(LIBS.mammoth);
+        const out = await window.mammoth.convertToHtml({ arrayBuffer: await fetchObjectArrayBuffer(file.bucket, file.key) });
+        html = `<div class="md-render docx-render">${await sanitizeHtml(out.value)}</div>`;
+      } else {
+        await loadScriptOnce(LIBS.xlsx);
+        const wb = window.XLSX.read(new Uint8Array(await fetchObjectArrayBuffer(file.bucket, file.key)), { type: 'array', sheetRows: 500 });
+        const sheets = await Promise.all(
+          wb.SheetNames.slice(0, 8).map(async (name, i) => `<div class="sheet-pane${i ? ' hidden' : ''}" data-sheet-pane="${i}">${await sanitizeHtml(window.XLSX.utils.sheet_to_html(wb.Sheets[name], { header: '', footer: '' }))}</div>`)
+        );
+        const tabs = wb.SheetNames.length > 1 ? `<div class="sheet-tabs">${wb.SheetNames.slice(0, 8).map((n, i) => `<button type="button" class="${i ? '' : 'active'}" data-sheet-tab="${i}">${escapeHtml(n)}</button>`).join('')}</div>` : '';
+        html = `<div class="sheet-render">${tabs}${sheets.join('')}<p class="modal-hint">Prévia das primeiras 500 linhas.</p></div>`;
+      }
+      richPreviewCache.set(id, html);
+    }
+    if (stillHere()) stage.innerHTML = html;
+  } catch (err) {
+    if (stillHere() && kind !== 'md') stage.insertAdjacentHTML('beforeend', `<p class="modal-hint">Não foi possível gerar a prévia: ${escapeHtml(err.message)}</p>`);
+  }
+}
+
+async function openEditor(file) {
+  editorState.file = file;
+  editorState.dirty = false;
+  const isMd = ['md', 'markdown'].includes(getExtension(file.key));
+  document.getElementById('modal-editor-title').textContent = file.name;
+  document.getElementById('editor-kicker').textContent = isMd ? 'EDITAR MARKDOWN' : 'EDITAR ARQUIVO';
+  document.querySelector('.editor-body').classList.toggle('with-preview', isMd);
+  const area = document.getElementById('editor-text');
+  area.value = 'Carregando…';
+  area.disabled = true;
+  setEditorStatus('');
+  openModal('modal-editor');
+  try {
+    const { text, etag } = await fetchFullText(file.bucket, file.key);
+    editorState.etag = etag;
+    area.value = text;
+    area.disabled = false;
+    area.focus();
+    if (isMd) document.getElementById('editor-preview').innerHTML = await renderMarkdown(text);
+  } catch (err) {
+    area.value = '';
+    toast(err.message, 'error');
+  }
+}
+
+function setEditorStatus(text, kind = '') {
+  const node = document.getElementById('editor-status');
+  node.textContent = text;
+  node.className = `editor-status ${kind}`;
+}
+
+async function saveEditor() {
+  const file = editorState.file;
+  if (!file) return;
+  try {
+    setEditorStatus('Salvando…');
+    const out = await saveTextFile(file.bucket, file.key, document.getElementById('editor-text').value, editorState.etag);
+    editorState.etag = out.etag;
+    editorState.dirty = false;
+    setEditorStatus(`Salvo ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`, 'ok');
+    await loadOverview(false);
+    if (state.selectedFile?.key === file.key) selectFile(file.bucket, file.key);
+  } catch (err) {
+    setEditorStatus('Não salvo', 'error');
+    toast(err.message, 'error');
+  }
+}
+
+function renderTeamPanel() {
+  const r = teamState.report;
+  const maxBytes = Math.max(1, ...r.members.map((m) => m.usage.bytes));
+  document.getElementById('team-summary').innerHTML = `
+    <div class="team-kpi"><span>Pessoas</span><strong>${formatNumber(r.members.filter((m) => m.status === 'active').length)}</strong><small>${r.members.filter((m) => m.status === 'pending').length} aguardando aprovação</small></div>
+    <div class="team-kpi"><span>Espaço dos membros</span><strong>${formatBytes(r.totals.bytes)}</strong><small>${formatNumber(r.totals.files)} arquivos</small></div>
+    <div class="team-kpi"><span>E-mail</span><strong>${r.emailReady ? 'Ativo' : 'Desligado'}</strong><small>${r.emailReady ? 'avisos e convites por SMTP' : 'configure o SMTP no menu'}</small></div>
+    <div class="team-kpi"><span>Push</span><strong>${r.pushReady ? 'Ativo' : 'Desligado'}</strong><small>${r.members.filter((m) => m.pushDevices).length} pessoa(s) com navegador ativo</small></div>`;
+  document.getElementById('team-list').innerHTML = r.members
+    .map((m) => {
+      const pct = Math.round((m.usage.bytes / maxBytes) * 100);
+      const chips = ['pending', 'changes', 'approved']
+        .map((k) => `<span class="team-chip ${k}${m.review[k] ? '' : ' zero'}">${REVIEW_LABELS[k]} <strong>${m.review[k] || 0}</strong></span>`)
+        .join('');
+      const statusPill = m.status === 'active' ? '' : `<span class="perm-pill${m.status === 'pending' ? ' write' : ''}">${m.status === 'pending' ? 'Aguardando aprovação' : 'Desativado'}</span>`;
+      const recent = m.recent.length
+        ? m.recent
+            .map((f) => `<button type="button" class="team-file" data-team-file-bucket="${escapeHtml(f.bucket)}" data-team-file-key="${escapeHtml(f.key)}"><span class="team-file-name">${escapeHtml(f.name)}</span><span class="team-file-meta">${formatBytes(f.size)} • ${formatRelativeDate(f.lastModified)}${f.reviewStatus !== 'none' ? ` • ${REVIEW_LABELS[f.reviewStatus]}` : ''}</span></button>`)
+            .join('')
+        : '<div class="people-empty">Nenhum arquivo ainda.</div>';
+      const signals = [
+        m.email ? `✉ ${escapeHtml(m.email)}${m.emailNotifications ? '' : ' (silenciado)'}` : 'sem e-mail',
+        m.googleConnected ? 'Google conectado' : '',
+        m.pushDevices ? `${m.pushDevices} navegador(es) com push` : '',
+        `último acesso ${m.lastLoginAt ? formatRelativeDate(m.lastLoginAt) : 'nunca'}`,
+      ].filter(Boolean);
+      return `
+        <article class="team-card">
+          <header class="team-card-head">
+            <span class="user-avatar team-avatar" aria-hidden="true">${escapeHtml(getInitials(m.name))}</span>
+            <div class="team-card-id">
+              <strong>${escapeHtml(m.name)} ${m.role === 'admin' ? '<span class="perm-pill">Admin</span>' : ''} ${statusPill}</strong>
+              <small>@${escapeHtml(m.username)} • ${signals.join(' • ')}</small>
+            </div>
+            <div class="team-card-actions">
+              <button class="btn-secondary" data-team-open="${escapeHtml(m.username)}" type="button">Ver arquivos</button>
+              <button class="btn-primary-navy" data-team-notify="${escapeHtml(m.username)}" type="button" ${m.status === 'active' ? '' : 'disabled'}>Notificar</button>
+            </div>
+          </header>
+          <div class="team-usage">
+            <div class="team-usage-bar"><span style="width:${pct}%"></span></div>
+            <span class="team-usage-text"><strong>${formatBytes(m.usage.bytes)}</strong> • ${formatNumber(m.usage.files)} arquivo(s)${m.openComments ? ` • ${m.openComments} comentário(s) abertos` : ''}</span>
+          </div>
+          <div class="team-chips">${chips}<span class="team-chip">Compartilhou <strong>${m.grantsGiven}</strong></span><span class="team-chip">Recebeu <strong>${m.grantsReceived}</strong></span></div>
+          <details class="team-recent"><summary>Últimos arquivos</summary><div>${recent}</div></details>
+        </article>`;
+    })
+    .join('');
+}
+
+async function openTeamPanel() {
+  openModal('modal-team');
+  document.getElementById('team-list').innerHTML = `<p class="modal-hint">Calculando o espaço de cada pessoa…</p>`;
+  try {
+    teamState.report = await fetchTeamReport();
+    renderTeamPanel();
+  } catch (err) {
+    document.getElementById('team-list').innerHTML = `<p class="modal-hint">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function openNotifyModal({ usernames = [], file = null } = {}) {
+  if (!teamState.report) {
+    try {
+      teamState.report = await fetchTeamReport();
+    } catch (err) {
+      toast(err.message, 'error');
+      return;
+    }
+  }
+  teamState.notifyFile = file;
+  document.getElementById('form-notify').reset();
+  const active = teamState.report.members.filter((m) => m.status === 'active' && m.username !== state.me.username);
+  document.getElementById('notify-people').innerHTML = active.length
+    ? active
+        .map((m) => `<label class="people-row"><input type="checkbox" value="${escapeHtml(m.username)}" ${usernames.includes(m.username) ? 'checked' : ''} /> <span><span class="people-name">${escapeHtml(m.name)}</span><span class="people-handle">@${escapeHtml(m.username)}${m.email ? '' : ' • sem e-mail'}</span></span></label>`)
+        .join('')
+    : `<div class="people-empty">Nenhuma outra pessoa ativa no time.</div>`;
+  const fileBox = document.getElementById('notify-file');
+  fileBox.classList.toggle('hidden', !file);
+  fileBox.innerHTML = file ? `Anexando o arquivo <strong>${escapeHtml(file.name)}</strong>: o e-mail leva link e prévia.` : '';
+  if (file) document.getElementById('notify-title').value = `Dá uma olhada: ${file.name}`;
+  document.getElementById('notify-email').disabled = !teamState.report.emailReady;
+  document.getElementById('notify-email').checked = teamState.report.emailReady;
+  document.getElementById('notify-push').disabled = !teamState.report.pushReady;
+  document.getElementById('notify-push').checked = teamState.report.pushReady;
+  openModal('modal-notify');
+  document.getElementById('notify-title').focus();
+}
+
+async function openSmtpModal() {
+  openModal('modal-smtp');
+  try {
+    const { smtp } = await fetchSmtpSettings();
+    document.getElementById('smtp-host').value = smtp.host;
+    document.getElementById('smtp-port').value = smtp.port || 465;
+    document.getElementById('smtp-user').value = smtp.user;
+    document.getElementById('smtp-pass').value = '';
+    document.getElementById('smtp-pass').placeholder = smtp.hasPassword ? '•••••••• (mantida)' : '';
+    document.getElementById('smtp-from').value = smtp.fromEmail;
+    document.getElementById('smtp-from-name').value = smtp.fromName || '';
+    document.getElementById('smtp-test-to').value = state.me.email || '';
+    document.getElementById('smtp-source').textContent = smtp.configured
+      ? `Configuração atual vem ${smtp.source === 'env' ? 'do arquivo .env do servidor. Ao salvar aqui, ela passa a valer no lugar do .env.' : 'deste painel.'}`
+      : 'Nenhum servidor de e-mail configurado ainda.';
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function renderEmailToggle() {
+  const on = state.me.emailNotifications !== false;
+  document.getElementById('btn-toggle-email-notif').textContent = `Notificações por e-mail: ${on ? 'ligadas' : 'desligadas'}`;
+}
+
+function bindTeamEvents() {
+  const closeMenu = () => document.getElementById('user-menu').classList.add('hidden');
+  renderEmailToggle();
+  document.getElementById('btn-open-team').addEventListener('click', () => {
+    closeMenu();
+    openTeamPanel();
+  });
+  document.getElementById('btn-open-smtp').addEventListener('click', () => {
+    closeMenu();
+    openSmtpModal();
+  });
+  document.getElementById('btn-toggle-email-notif').addEventListener('click', async () => {
+    try {
+      const { user } = await updatePreferences({ emailNotifications: state.me.emailNotifications === false });
+      state.me.emailNotifications = user.emailNotifications;
+      renderEmailToggle();
+      toast(user.emailNotifications ? 'Você volta a receber avisos por e-mail.' : 'Avisos automáticos por e-mail desligados.', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('btn-team-add').addEventListener('click', () => {
+    closeModal('modal-team');
+    openModal('modal-users');
+    renderUsersPanel();
+    document.getElementById('new-user-details').open = true;
+    document.getElementById('new-user-name').focus();
+  });
+  document.getElementById('btn-team-notify-all').addEventListener('click', () => openNotifyModal());
+
+  document.getElementById('team-list').addEventListener('click', (e) => {
+    const open = e.target.closest('[data-team-open]');
+    const notify = e.target.closest('[data-team-notify]');
+    const fileBtn = e.target.closest('[data-team-file-key]');
+    if (open) {
+      closeModal('modal-team');
+      navigateTo({ mode: 'bucket', bucket: teamState.report.members.find((m) => m.username === open.dataset.teamOpen).home.bucket, prefix: `${open.dataset.teamOpen}/` });
+    } else if (notify) {
+      openNotifyModal({ usernames: [notify.dataset.teamNotify] });
+    } else if (fileBtn) {
+      const { teamFileBucket: bucket, teamFileKey: key } = fileBtn.dataset;
+      closeModal('modal-team');
+      navigateTo({ mode: 'bucket', bucket, prefix: fileDir(key) });
+      setTimeout(() => selectFile(bucket, key), 150);
+    }
+  });
+
+  document.getElementById('notify-all').addEventListener('change', (e) => {
+    document.querySelectorAll('#notify-people input').forEach((i) => {
+      i.checked = e.target.checked;
+      i.disabled = e.target.checked;
+    });
+  });
+
+  document.getElementById('form-notify').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const all = document.getElementById('notify-all').checked;
+    const usernames = all ? 'all' : [...document.querySelectorAll('#notify-people input:checked')].map((i) => i.value);
+    const btn = document.getElementById('btn-send-notify');
+    btn.disabled = true;
+    try {
+      const out = await sendTeamNotification({
+        usernames,
+        title: document.getElementById('notify-title').value.trim(),
+        message: document.getElementById('notify-message').value.trim(),
+        file: teamState.notifyFile ? { bucket: teamState.notifyFile.bucket, key: teamState.notifyFile.key } : null,
+        channels: { email: document.getElementById('notify-email').checked, push: document.getElementById('notify-push').checked },
+      });
+      const parts = [];
+      if (out.emailed) parts.push(`${out.emailed} e-mail(s)`);
+      if (out.pushed) parts.push(`${out.pushed} push`);
+      toast(parts.length ? `Aviso enviado: ${parts.join(' e ')}.` : 'Nada foi enviado: ninguém tem e-mail ou push ativo.', parts.length ? 'success' : 'error');
+      if (out.failures?.length) toast(`Sem e-mail: ${out.failures.map((f) => `@${f.username} (${f.error})`).join(', ')}`, 'error');
+      closeModal('modal-notify');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('form-smtp').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await saveSmtpSettings({
+        host: document.getElementById('smtp-host').value.trim(),
+        port: Number(document.getElementById('smtp-port').value),
+        user: document.getElementById('smtp-user').value.trim(),
+        pass: document.getElementById('smtp-pass').value,
+        fromEmail: document.getElementById('smtp-from').value.trim(),
+        fromName: document.getElementById('smtp-from-name').value.trim(),
+      });
+      state.integrations.email = true;
+      toast('Configuração de e-mail salva.', 'success');
+      closeModal('modal-smtp');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('btn-smtp-test').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    e.target.textContent = 'Enviando…';
+    try {
+      const out = await sendSmtpTest(document.getElementById('smtp-test-to').value.trim());
+      toast(`E-mail de teste enviado para ${out.to}.`, 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      e.target.disabled = false;
+      e.target.textContent = 'Enviar teste';
+    }
+  });
+
+  // Painel lateral: editar, notificar e abas de planilha
+  document.getElementById('preview-actions').addEventListener('click', (e) => {
+    const file = state.selectedFile;
+    if (!file) return;
+    if (e.target.closest('[data-edit-file]')) openEditor(file);
+    if (e.target.closest('[data-notify-file]')) openNotifyModal({ file });
+  });
+  document.getElementById('preview-stage').addEventListener('click', (e) => {
+    const tab = e.target.closest('[data-sheet-tab]');
+    if (!tab) return;
+    const stage = document.getElementById('preview-stage');
+    stage.querySelectorAll('[data-sheet-tab]').forEach((b) => b.classList.toggle('active', b === tab));
+    stage.querySelectorAll('[data-sheet-pane]').forEach((p) => p.classList.toggle('hidden', p.dataset.sheetPane !== tab.dataset.sheetTab));
+  });
+
+  const area = document.getElementById('editor-text');
+  let previewTimer = null;
+  area.addEventListener('input', () => {
+    editorState.dirty = true;
+    setEditorStatus('Alterações não salvas', 'dirty');
+    if (!document.querySelector('.editor-body').classList.contains('with-preview')) return;
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(async () => {
+      document.getElementById('editor-preview').innerHTML = await renderMarkdown(area.value);
+    }, 250);
+  });
+  area.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      saveEditor();
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      area.setRangeText('  ', area.selectionStart, area.selectionEnd, 'end');
+      area.dispatchEvent(new Event('input'));
+    }
+  });
+  document.getElementById('btn-editor-save').addEventListener('click', saveEditor);
+}
+
 async function bootApp() {
   try {
-    const { user } = await fetchMe();
+    const { user, integrations } = await fetchMe();
     state.me = user;
+    state.integrations = integrations || {};
   } catch {
     return; // requestJson já redireciona para /login em caso de 401
   }
   scopeStorageToUser(state.me.username);
   renderUserChip();
   bindAccountEvents();
+  bindGoogleEvents();
+  bindIntegrationEvents();
+  bindTeamEvents();
   refreshPendingBadge();
   await loadOverview(false);
+  handleGoogleReturn();
 }
 
 if (window.location.protocol === 'file:') {

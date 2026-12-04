@@ -76,6 +76,109 @@ export function revokeGrant(id) {
   return requestJson(`/api/grants/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
+// Integração Google Drive (conexão, navegador de pastas e sincronizações)
+export function fetchGoogleStatus() {
+  return requestJson('/api/google/status');
+}
+
+export function disconnectGoogle() {
+  return sendJsonRequest('/api/google/disconnect', 'POST', {});
+}
+
+export function fetchGoogleFolders(parent = 'root') {
+  return requestJson(`/api/google/folders?parent=${encodeURIComponent(parent)}`);
+}
+
+export function createGoogleSync(body) {
+  return sendJsonRequest('/api/google/syncs', 'POST', body);
+}
+
+export function runGoogleSync(id) {
+  return sendJsonRequest(`/api/google/syncs/${encodeURIComponent(id)}/run`, 'POST', {});
+}
+
+export function updateGoogleSync(id, patch) {
+  return sendJsonRequest(`/api/google/syncs/${encodeURIComponent(id)}`, 'PATCH', patch);
+}
+
+export function deleteGoogleSync(id) {
+  return requestJson(`/api/google/syncs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export function fetchPickerConfig() {
+  return requestJson('/api/google/picker');
+}
+
+export function createGoogleImport(body) {
+  return sendJsonRequest('/api/google/imports', 'POST', body);
+}
+
+// YouTube, IA (Gemini) e notificações push (Firebase)
+export function publishToYouTube(body) {
+  return sendJsonRequest('/api/youtube/uploads', 'POST', body);
+}
+
+export function fetchAiSummary(bucket, key) {
+  return requestJson(`/api/ai/summary?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(key)}`);
+}
+
+export function generateAiSummary(bucket, key) {
+  return sendJsonRequest(`/api/ai/summary?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(key)}`, 'POST', {});
+}
+
+export function fetchPushConfig() {
+  return requestJson('/api/push/config');
+}
+
+export function subscribePush(token) {
+  return sendJsonRequest('/api/push/subscribe', 'POST', { token });
+}
+
+// Painel do time, avisos diretos, SMTP, preferências e edição de texto
+export function fetchTeamReport() {
+  return requestJson('/api/admin/team');
+}
+
+export function sendTeamNotification(body) {
+  return sendJsonRequest('/api/admin/notify', 'POST', body);
+}
+
+export function fetchSmtpSettings() {
+  return requestJson('/api/admin/settings/smtp');
+}
+
+export function saveSmtpSettings(body) {
+  return sendJsonRequest('/api/admin/settings/smtp', 'PUT', body);
+}
+
+export function sendSmtpTest(to) {
+  return sendJsonRequest('/api/admin/settings/smtp/test', 'POST', { to });
+}
+
+export function updatePreferences(patch) {
+  return sendJsonRequest('/api/auth/preferences', 'PATCH', patch);
+}
+
+export function saveTextFile(bucket, key, content, etag) {
+  return sendJsonRequest(`/api/buckets/${encodeURIComponent(bucket)}/text?key=${encodeURIComponent(key)}`, 'PUT', { content, etag });
+}
+
+export async function fetchObjectArrayBuffer(bucket, key) {
+  const res = await fetch(getObjectStreamUrl(bucket, key, false));
+  if (!res.ok) throw new Error(`Falha ao ler o arquivo (${res.status})`);
+  return res.arrayBuffer();
+}
+
+export async function fetchFullText(bucket, key) {
+  const res = await fetch(getObjectStreamUrl(bucket, key, false), { cache: 'no-store' });
+  if (!res.ok) throw new Error(`Falha ao ler o arquivo (${res.status})`);
+  return { text: await res.text(), etag: (res.headers.get('etag') || '').replace(/"/g, '') };
+}
+
+export function sendTestPush() {
+  return sendJsonRequest('/api/push/test', 'POST', {});
+}
+
 export function fetchOverview(forceRefresh = false) {
   return requestJson(`/api/overview${forceRefresh ? '?refresh=1' : ''}`);
 }

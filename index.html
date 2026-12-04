@@ -170,11 +170,16 @@
           <svg class="user-caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
         </button>
         <div id="user-menu" class="user-menu hidden" role="menu">
+          <button id="btn-open-team" class="user-menu-item admin-only" role="menuitem" type="button">Painel do time</button>
+          <button id="btn-open-smtp" class="user-menu-item admin-only" role="menuitem" type="button">Configurar e-mail (SMTP)</button>
           <button id="btn-open-users" class="user-menu-item admin-only" role="menuitem" type="button">
             Gerenciar usuários
             <span id="pending-users-badge" class="nav-badge attention hidden">0</span>
           </button>
           <button id="btn-open-my-shares" class="user-menu-item" role="menuitem" type="button">Pastas que compartilhei</button>
+          <button id="btn-open-google" class="user-menu-item" role="menuitem" type="button">Google Drive e YouTube</button>
+          <button id="btn-enable-push" class="user-menu-item hidden" role="menuitem" type="button">Ativar notificações</button>
+          <button id="btn-toggle-email-notif" class="user-menu-item" role="menuitem" type="button">Notificações por e-mail: ligadas</button>
           <button id="btn-open-password" class="user-menu-item" role="menuitem" type="button">Trocar senha</button>
           <button id="btn-logout" class="user-menu-item danger" role="menuitem" type="button">Sair</button>
         </div>
@@ -301,6 +306,7 @@
       </div>
       <div id="preview-review-section" class="preview-review-section"></div>
       <div id="preview-actions" class="preview-actions"></div>
+      <div id="preview-ai" class="preview-ai hidden"></div>
       <div id="preview-inspector" class="preview-inspector hidden"></div>
       <div id="preview-meta" class="preview-meta"></div>
     </aside>
@@ -737,6 +743,7 @@
               </div>
             </div>
             <label class="checkbox-inline"><input id="new-user-admin" type="checkbox" /> Administrador (vê e gerencia todos os buckets)</label>
+            <label class="checkbox-inline"><input id="new-user-invite" type="checkbox" checked /> Enviar convite por e-mail com usuário e senha</label>
             <div class="modal-footer flush">
               <button id="btn-gen-password" class="btn-secondary" type="button">Gerar senha</button>
               <button class="btn-primary-navy" type="submit">Criar usuário</button>
@@ -758,7 +765,7 @@
         <button class="icon-btn modal-close" data-close-modal="modal-password" type="button" aria-label="Fechar">×</button>
       </div>
       <form id="form-password" class="modal-body">
-        <div class="form-field">
+        <div id="pw-current-field" class="form-field">
           <label for="pw-current">Senha atual</label>
           <input id="pw-current" class="input-control" type="password" autocomplete="current-password" required />
         </div>
@@ -769,6 +776,232 @@
         <div class="modal-footer flush">
           <button class="btn-secondary" data-close-modal="modal-password" type="button">Cancelar</button>
           <button class="btn-primary-navy" type="submit">Salvar nova senha</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- GOOGLE DRIVE: CONEXÃO E SINCRONIZAÇÕES -->
+  <div id="modal-google" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-google-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">INTEGRAÇÕES</span>
+          <h2 id="modal-google-title">Google Drive e YouTube</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-google" type="button" aria-label="Fechar">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="google-connection" class="google-connection"></div>
+        <div id="google-syncs" class="share-current"></div>
+        <div id="youtube-connection" class="google-connection youtube-connection"></div>
+        <div id="youtube-jobs" class="share-current"></div>
+
+        <details id="google-new-sync" class="new-user-box hidden">
+          <summary>+ Nova sincronização</summary>
+          <form id="form-google-sync" class="new-user-form">
+            <div class="form-field">
+              <div class="gdrive-label-row">
+                <span class="field-label">Pasta do Google Drive</span>
+                <button id="btn-open-picker" class="btn-secondary hidden" type="button">Escolher com o Google Picker</button>
+              </div>
+              <nav id="gdrive-crumbs" class="gdrive-crumbs" aria-label="Caminho no Google Drive"></nav>
+              <div id="gdrive-folders" class="gdrive-folders" role="listbox" aria-label="Pastas do Google Drive"></div>
+              <p id="gdrive-picked" class="modal-hint"></p>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label for="gsync-bucket">Bucket de destino</label>
+                <select id="gsync-bucket" class="input-control"></select>
+              </div>
+              <div class="form-field">
+                <label for="gsync-prefix">Pasta de destino</label>
+                <input id="gsync-prefix" class="input-control" type="text" autocomplete="off" spellcheck="false" required />
+              </div>
+            </div>
+            <label class="checkbox-inline"><input id="gsync-auto" type="checkbox" checked /> <span id="gsync-auto-label">Sincronizar automaticamente</span></label>
+            <p class="modal-hint">A cópia é do Google Drive para cá. Arquivos novos ou alterados são copiados a cada execução; nada é apagado de nenhum dos lados. Documentos, Planilhas e Apresentações do Google viram .docx, .xlsx e .pptx.</p>
+            <div class="modal-footer flush">
+              <button id="btn-create-gsync" class="btn-primary-navy" type="submit" disabled>Sincronizar esta pasta</button>
+            </div>
+          </form>
+        </details>
+      </div>
+    </div>
+  </div>
+
+  <!-- PAINEL DO TIME (ADMIN) -->
+  <div id="modal-team" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-team-title">
+    <div class="modal-card modal-xl">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">ADMINISTRAÇÃO</span>
+          <h2 id="modal-team-title">Painel do time</h2>
+        </div>
+        <div class="modal-header-actions">
+          <button id="btn-team-notify-all" class="btn-secondary" type="button">Notificar o time</button>
+          <button id="btn-team-add" class="btn-primary-navy" type="button">+ Cadastrar pessoa</button>
+          <button class="icon-btn modal-close" data-close-modal="modal-team" type="button" aria-label="Fechar">×</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="team-summary" class="team-summary"></div>
+        <div id="team-list" class="team-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- NOTIFICAÇÃO DIRETA -->
+  <div id="modal-notify" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-notify-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">NOTIFICAÇÃO</span>
+          <h2 id="modal-notify-title">Enviar aviso ao time</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-notify" type="button" aria-label="Fechar">×</button>
+      </div>
+      <form id="form-notify" class="modal-body">
+        <div class="form-field">
+          <span class="field-label">Para</span>
+          <label class="checkbox-inline"><input id="notify-all" type="checkbox" /> Todo o time</label>
+          <div id="notify-people" class="people-picker" role="group" aria-label="Destinatários"></div>
+        </div>
+        <div class="form-field">
+          <label for="notify-title">Assunto</label>
+          <input id="notify-title" class="input-control" type="text" maxlength="120" required />
+        </div>
+        <div class="form-field">
+          <label for="notify-message">Mensagem</label>
+          <textarea id="notify-message" class="input-control" rows="5" maxlength="4000"></textarea>
+        </div>
+        <div id="notify-file" class="notify-file hidden"></div>
+        <div class="form-field">
+          <span class="field-label">Enviar por</span>
+          <div class="notify-channels">
+            <label class="checkbox-inline"><input id="notify-email" type="checkbox" checked /> E-mail (com prévia do arquivo)</label>
+            <label class="checkbox-inline"><input id="notify-push" type="checkbox" checked /> Notificação no navegador</label>
+          </div>
+        </div>
+        <div class="modal-footer flush">
+          <button class="btn-secondary" data-close-modal="modal-notify" type="button">Cancelar</button>
+          <button id="btn-send-notify" class="btn-primary-navy" type="submit">Enviar aviso</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- CONFIGURAÇÃO DE E-MAIL (SMTP) -->
+  <div id="modal-smtp" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-smtp-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">ADMINISTRAÇÃO</span>
+          <h2 id="modal-smtp-title">E-mail de envio (SMTP)</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-smtp" type="button" aria-label="Fechar">×</button>
+      </div>
+      <form id="form-smtp" class="modal-body">
+        <p id="smtp-source" class="modal-hint"></p>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="smtp-host">Servidor</label>
+            <input id="smtp-host" class="input-control" type="text" placeholder="smtp.seuprovedor.com" required />
+          </div>
+          <div class="form-field">
+            <label for="smtp-port">Porta</label>
+            <input id="smtp-port" class="input-control" type="number" min="1" max="65535" value="465" required />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="smtp-user">Usuário</label>
+            <input id="smtp-user" class="input-control" type="text" autocomplete="off" />
+          </div>
+          <div class="form-field">
+            <label for="smtp-pass">Senha</label>
+            <input id="smtp-pass" class="input-control" type="password" autocomplete="new-password" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="smtp-from">E-mail do remetente</label>
+            <input id="smtp-from" class="input-control" type="email" required />
+          </div>
+          <div class="form-field">
+            <label for="smtp-from-name">Nome do remetente</label>
+            <input id="smtp-from-name" class="input-control" type="text" maxlength="80" />
+          </div>
+        </div>
+        <p class="modal-hint">Porta 465 usa TLS direto; 587 usa STARTTLS. A senha fica cifrada no servidor e nunca volta para o navegador.</p>
+        <div class="form-field">
+          <label for="smtp-test-to">Enviar teste para</label>
+          <div class="input-with-btn">
+            <input id="smtp-test-to" class="input-control" type="email" placeholder="seu@email.com" />
+            <button id="btn-smtp-test" class="btn-secondary" type="button">Enviar teste</button>
+          </div>
+        </div>
+        <div class="modal-footer flush">
+          <button class="btn-secondary" data-close-modal="modal-smtp" type="button">Cancelar</button>
+          <button class="btn-primary-navy" type="submit">Salvar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- EDITOR DE TEXTO / MARKDOWN -->
+  <div id="modal-editor" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-editor-title">
+    <div class="modal-card modal-xl editor-card">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker" id="editor-kicker">EDITAR ARQUIVO</span>
+          <h2 id="modal-editor-title">—</h2>
+        </div>
+        <div class="modal-header-actions">
+          <span id="editor-status" class="editor-status"></span>
+          <button id="btn-editor-save" class="btn-primary-navy" type="button">Salvar <kbd>⌘S</kbd></button>
+          <button class="icon-btn modal-close" data-close-modal="modal-editor" type="button" aria-label="Fechar">×</button>
+        </div>
+      </div>
+      <div class="editor-body">
+        <textarea id="editor-text" class="editor-text" spellcheck="false" aria-label="Conteúdo do arquivo"></textarea>
+        <div id="editor-preview" class="editor-preview md-render" aria-label="Prévia"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PUBLICAR NO YOUTUBE -->
+  <div id="modal-youtube" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-youtube-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">YOUTUBE</span>
+          <h2 id="modal-youtube-title">Publicar vídeo</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-youtube" type="button" aria-label="Fechar">×</button>
+      </div>
+      <form id="form-youtube" class="modal-body">
+        <p id="youtube-target" class="modal-hint"></p>
+        <div class="form-field">
+          <label for="yt-title">Título</label>
+          <input id="yt-title" class="input-control" type="text" maxlength="100" required />
+        </div>
+        <div class="form-field">
+          <label for="yt-description">Descrição</label>
+          <textarea id="yt-description" class="input-control" rows="4" maxlength="5000"></textarea>
+        </div>
+        <div class="form-field">
+          <label for="yt-privacy">Visibilidade</label>
+          <select id="yt-privacy" class="input-control">
+            <option value="private">Privado (só você)</option>
+            <option value="unlisted">Não listado (quem tiver o link)</option>
+            <option value="public">Público</option>
+          </select>
+        </div>
+        <p class="modal-hint">Enquanto o app não passar pela auditoria da API do YouTube, o Google deixa os vídeos enviados como privados. Depois é só mudar a visibilidade no YouTube Studio.</p>
+        <div class="modal-footer flush">
+          <button id="btn-yt-ai" class="btn-secondary hidden" type="button">Sugerir com IA</button>
+          <button class="btn-primary-navy" type="submit">Publicar no YouTube</button>
         </div>
       </form>
     </div>

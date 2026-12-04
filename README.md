@@ -8,8 +8,12 @@ Construído em **HTML, CSS e JavaScript puro** com uma ponte Node.js **zero-depe
 
 ---
 
-## Principais recursos (v2.4)
+## Principais recursos (v2.5)
 
+- **Painel do time, e-mail e avisos diretos:** o admin vê quanto espaço cada pessoa ocupa, os arquivos recentes e os status de revisão por membro, cadastra pessoas com convite por e-mail e envia avisos por e-mail (template com prévia do arquivo e link direto) e push.
+- **Prévias e edição no navegador:** Markdown renderizado, Word (`.docx`) e planilhas (`.xlsx`, `.xls`, `.ods`, `.csv`) no painel lateral; editor para `.md`, `.txt`, `.csv`, `.json` e código, com prévia ao vivo do Markdown e proteção contra edição simultânea.
+- **Google Picker, YouTube, Gemini e Firebase:** escolha arquivos pelo seletor oficial do Google, publique vídeos no YouTube direto do servidor, gere resumo e etiquetas com IA e receba notificações push.
+- **Entrar com Google + sincronização com o Google Drive:** login pelo Gmail na tela de entrada e, no menu da conta, conexão somente leitura com o Google Drive para copiar pastas (com subpastas) para o seu espaço, de forma incremental e automática. Documentos, Planilhas e Apresentações do Google viram `.docx`, `.xlsx` e `.pptx`.
 - **Modo Review & Aprovação estilo *Frame.io*:** comente no **segundo exato do vídeo** (`00:14`) com auto-pause e marcadores clicáveis na timeline, aprove ou peça ajustes em 1 clique (`✓ Aprovado` / `🛠️ Pedir Ajuste`) direto nos links públicos `/s/:code` ou no painel, filtre criativos por status de aprovação e gere em 1 clique um **Briefing/Prompt em Markdown** pronto para agentes de IA ou editores.
 - **Todos os buckets em um só lugar + Projetos agrupados:** visão consolidada de espaço ocupado, contagem de objetos e agrupamento inteligente por projetos (via `projects.json` + detecção automática por prefixo).
 - **Seleção em Lote + Streaming `.zip` sem disco:** checkboxes, `Shift+Clique` e `⌘A`, barra de ações em massa (**Mover em lote**, **Excluir em lote**, **Copiar todos os links**) e **Download em `.zip` via streaming direto** de qualquer pasta, projeto ou seleção de arquivos (zero uso de disco temporário no servidor).
@@ -205,6 +209,55 @@ Pronto! Acesse `https://drive.seu-dominio.com`, entre com o administrador defini
 - **Compartilhar com pessoas:** em qualquer pasta do seu espaço, botão *Compartilhar com pessoas* → escolha quem e se a pessoa **pode ver e baixar** ou **pode editar e enviar**. Quem recebe vê a pasta em *Compartilhados comigo*, sem sair do próprio ambiente. Quem recebeu não pode repassar a pasta.
 - Estado salvo em `DRIVE_DATA_DIR`: `users.json`, `sessions.json` (só o hash do token) e `grants.json`, todos com `chmod 600`.
 - Favoritos e árvore expandida ficam separados por usuário no navegador.
+
+## Entrar com Google e sincronizar com o Google Drive (v2.5)
+
+1. No [Google Cloud Console](https://console.cloud.google.com/), no seu projeto:
+   - **APIs e serviços → Biblioteca:** ative a **Google Drive API**.
+   - **Tela de permissão OAuth:** tipo *Externo*, com nome do app, e-mail de suporte e o domínio do Drive. Inclua os escopos `openid`, `email`, `profile` e `.../auth/drive.readonly`.
+   - **Credenciais → Criar credenciais → ID do cliente OAuth → Aplicativo da Web.** Em *URIs de redirecionamento autorizados*, cadastre `https://drive.seu-dominio.com/api/auth/google/callback`. Um cliente do tipo *Computador* (*installed*) não serve, porque só aceita `http://localhost`.
+2. Coloque `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET` no `.env` do servidor e reinicie o serviço. O botão **Entrar com Google** aparece sozinho na tela de login.
+3. **Como as contas se ligam:**
+   - Entrar com Google acha a conta pelo ID do Google.
+   - Se não achar, procura um e-mail *confirmado*: o do admin no `.env` ou um cadastrado pelo admin.
+   - Se também não achar, cria uma conta nova, que segue o `DRIVE_SIGNUP_MODE`.
+   - Um e-mail digitado no cadastro público não se liga sozinho, porque isso deixaria alguém sequestrar a conta. A pessoa entra com a senha e conecta o Google pelo menu da conta.
+4. **Sincronização:**
+   - No menu do avatar, abra **Google Drive → Conectar**, escolha a pasta e o destino.
+   - A cópia vai em uma direção só (Google Drive → Garage) e é incremental: pula o que não mudou.
+   - Arquivos grandes são enviados em multipart de 20 MB, sem passar pelo disco.
+   - Nada é apagado de nenhum lado.
+   - Roda automaticamente a cada `GOOGLE_SYNC_MINUTES` e também pelo botão *Sincronizar agora*.
+   - Os refresh tokens ficam cifrados (AES-256-GCM) em `DRIVE_DATA_DIR/google.json`.
+5. **Publicação do app no Google:**
+   - Em *Teste*, só os usuários de teste cadastrados conseguem entrar, e a conexão com o Drive expira a cada 7 dias.
+   - Em *Produção* sem verificação, o Google mostra o aviso de "app não verificado" e aceita até 100 usuários. O login simples (`openid email profile`) não precisa de verificação.
+   - O `drive.readonly` é um escopo restrito: liberar para o público geral exige a verificação do Google.
+
+## Picker, YouTube, Gemini, Firebase e E-mail (v2.5)
+
+Cada integração liga sozinha quando suas variáveis estão no `.env` (veja `.env.example`). Sem elas, o botão correspondente simplesmente não aparece.
+
+- **Google Picker** (`GOOGLE_PICKER_API_KEY`): no painel *Google Drive e YouTube → Nova sincronização*, o botão *Escolher com o Google Picker* abre o seletor oficial. Escolher uma pasta cria uma sincronização; escolher arquivos ou várias pastas faz uma importação única.
+- **YouTube** (YouTube Data API v3 ativa no mesmo projeto):
+  - A pessoa conecta o canal no painel. Depois, abre um vídeo e usa *Publicar no YouTube*.
+  - O upload sai do servidor direto do bucket, em stream e sem passar pelo disco.
+  - A cota padrão permite cerca de 6 envios por dia.
+  - Projetos sem a auditoria da API do YouTube têm os vídeos travados como privados.
+- **Gemini** (`GEMINI_API_KEY`):
+  - O botão *Resumo com IA* no painel do arquivo gera resumo, etiquetas e um nome sugerido. Para vídeos, também sugere título e descrição do YouTube.
+  - Lê imagens, PDFs, textos, áudios e vídeos curtos de até `GEMINI_MAX_BYTES`.
+  - O resultado fica em cache por ETag em `ai.json`, e cada pessoa tem limite de 30 resumos por hora.
+- **Firebase Cloud Messaging** (`FIREBASE_WEB_CONFIG`, `FIREBASE_VAPID_KEY`, `FIREBASE_SERVICE_ACCOUNT`):
+  - *Ativar notificações* no menu da conta registra o navegador.
+  - Avisos enviados: pasta compartilhada, cadastro pendente para os admins, aprovação/ajuste/comentário em links `/s/` (no máximo 1 aviso a cada 2 min por link), sincronização e YouTube.
+  - O servidor assina o JWT da conta de serviço sozinho, sem SDK.
+- **E-mail (SMTP)** (`SMTP_*` ou o painel *Configurar e-mail*):
+  - Os mesmos avisos chegam por e-mail, em um template com a marca, prévia do arquivo (imagem inline ou trecho do texto) e link direto para abrir o arquivo.
+  - Também saem por e-mail o convite com usuário e senha ao cadastrar alguém e o aviso de "acesso aprovado".
+  - A senha salva no painel fica cifrada em `settings.json`.
+  - Cada pessoa pode desligar os avisos automáticos, mas avisos diretos do admin chegam sempre.
+- **Painel do time** (admin): espaço e arquivos por pessoa, status de revisão, pastas compartilhadas e recebidas, Google e push conectados, últimos arquivos e botão *Notificar* (e-mail e/ou push, com arquivo anexado como link e prévia).
 
 ---
 

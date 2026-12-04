@@ -19,8 +19,36 @@ import path from 'node:path';
 import os from 'node:os';
 import zlib from 'node:zlib';
 import { once } from 'node:events';
+import { Readable } from 'node:stream';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  GoogleApiError,
+  SCOPE_DRIVE_READ,
+  SCOPE_LOGIN,
+  SCOPE_YOUTUBE_UPLOAD,
+  buildAuthUrl,
+  createPkcePair,
+  decryptSecret,
+  deriveTokenKey,
+  describeDriveDownload,
+  encryptSecret,
+  exchangeCode,
+  geminiGenerateJson,
+  getDriveFile,
+  isDriveFolder,
+  listDriveChildren,
+  listSharedDrives,
+  loadServiceAccount,
+  openDriveDownload,
+  putYouTubeVideo,
+  readIdTokenClaims,
+  refreshAccessToken,
+  revokeToken,
+  sendFcmNotification,
+  startYouTubeUpload,
+} from './google.mjs';
+import { isValidEmail, sendMail } from './mailer.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -138,6 +166,39 @@ const config = {
   usersBucket: getEnv('DRIVE_USERS_BUCKET', 'drive-users'),
   signupMode: getEnv('DRIVE_SIGNUP_MODE', 'approval'), // approval | open | closed
   sessionDays: Number(getEnv('DRIVE_SESSION_DAYS', '30')),
+  // Google: login pelo Gmail + sincronização com o Google Drive (cliente OAuth do tipo "Aplicativo da Web")
+  googleClientId: getEnv('GOOGLE_CLIENT_ID', ''),
+  googleClientSecret: getEnv('GOOGLE_CLIENT_SECRET', ''),
+  googleRedirectUri: getEnv('GOOGLE_REDIRECT_URI', ''),
+  googleTokenKey: getEnv('GOOGLE_TOKEN_KEY', ''),
+  googleSyncMinutes: Number(getEnv('GOOGLE_SYNC_MINUTES', '60')),
+  googleFilePath: path.join(dataDir, 'google.json'),
+  googleSyncsFilePath: path.join(dataDir, 'google-syncs.json'),
+  googleSyncsDir: path.join(dataDir, 'google-syncs'),
+  // Google Picker (chave de API do navegador, restrita ao domínio do Drive)
+  googlePickerApiKey: getEnv('GOOGLE_PICKER_API_KEY', ''),
+  googleAppId: getEnv('GOOGLE_APP_ID', ''),
+  // YouTube: privacidade padrão dos envios (private | unlisted | public)
+  youtubeDefaultPrivacy: getEnv('YOUTUBE_DEFAULT_PRIVACY', 'private'),
+  youtubeFilePath: path.join(dataDir, 'youtube.json'),
+  // Gemini API (resumo e etiquetas de arquivos)
+  geminiApiKey: getEnv('GEMINI_API_KEY', ''),
+  geminiModel: getEnv('GEMINI_MODEL', 'gemini-2.5-flash'),
+  geminiMaxBytes: Number(getEnv('GEMINI_MAX_BYTES', String(18 * 1024 * 1024))),
+  aiFilePath: path.join(dataDir, 'ai.json'),
+  // Firebase Cloud Messaging (notificações push no navegador)
+  firebaseWebConfig: parseJsonEnv(getEnv('FIREBASE_WEB_CONFIG', ''), null),
+  firebaseVapidKey: getEnv('FIREBASE_VAPID_KEY', ''),
+  firebaseServiceAccountPath: getEnv('FIREBASE_SERVICE_ACCOUNT', ''),
+  pushFilePath: path.join(dataDir, 'push.json'),
+  // E-mail (SMTP). Pode ser trocado depois pelo painel do admin (fica cifrado em settings.json)
+  smtpHost: getEnv('SMTP_HOST', ''),
+  smtpPort: Number(getEnv('SMTP_PORT', '465')),
+  smtpUser: getEnv('SMTP_USER', ''),
+  smtpPass: getEnv('SMTP_PASS', ''),
+  smtpFrom: getEnv('SMTP_FROM', ''),
+  smtpFromName: getEnv('SMTP_FROM_NAME', ''),
+  settingsFilePath: path.join(dataDir, 'settings.json'),
 };
 
 const MULTIPART_PART_SIZE = 20 * 1024 * 1024; // 20 MB (seguro atrás do Cloudflare Free 100 MB)
@@ -278,6 +339,9 @@ function publicUserView(user) {
     createdAt: user.createdAt,
     lastLoginAt: user.lastLoginAt || null,
     home: getUserHome(user),
+    hasPassword: Boolean(user.passwordHash),
+    emailNotifications: user.emailNotifications !== false,
+    googleLinked: Boolean(user.googleSub),
   };
 }
 
@@ -320,6 +384,14 @@ async function bootstrapAccounts() {
     usersMemory.push(admin);
     saveUsersStore();
     console.log(`[Garage Drive] Administrador "${username}" criado. Já pode remover DRIVE_ADMIN_PASS do arquivo .env.`);
+  }
+
+  // O e-mail do admin inicial veio do .env do servidor: é confiável para vincular o login pelo Google
+  const adminEmail = String(config.adminEmail || '').trim().toLowerCase();
+  const bootstrapAdmin = adminEmail && usersMemory.find((u) => u.role === 'admin' && String(u.email || '').toLowerCase() === adminEmail);
+  if (bootstrapAdmin && !bootstrapAdmin.emailVerified) {
+    bootstrapAdmin.emailVerified = true;
+    saveUsersStore();
   }
 
   for (const u of usersMemory.filter((x) => x.status === 'active')) {
@@ -542,6 +614,1435 @@ function filterOverviewForUser(overview, user) {
     me: publicUserView(user),
     workspace,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Google: login pelo Gmail e sincronização Google Drive -> Garage
+// ---------------------------------------------------------------------------
+const GOOGLE_STATE_COOKIE = 'gd_oauth';
+const GOOGLE_STATE_TTL_MS = 10 * 60 * 1000;
+const GOOGLE_SYNC_CONCURRENCY = 3;
+const DRIVE_ID_RE = /^[A-Za-z0-9_-]{5,128}$/;
+const googleEnabled = Boolean(config.googleClientId && config.googleClientSecret);
+const googleTokenKey = googleEnabled ? deriveTokenKey(config.googleTokenKey || config.googleClientSecret) : null;
+
+let googleConnections = readJsonStore(config.googleFilePath, 'connections');
+let googleSyncs = readJsonStore(config.googleSyncsFilePath, 'syncs');
+const saveGoogleConnections = () => writeJsonStore(config.googleFilePath, 'connections', googleConnections);
+const saveGoogleSyncs = () => writeJsonStore(config.googleSyncsFilePath, 'syncs', googleSyncs);
+const googleOAuthStates = new Map(); // state -> { mode, username, next, verifier, exp }
+const googleAccessTokens = new Map(); // username -> { token, exp }
+const googleSyncProgress = new Map(); // syncId -> progresso da execução em andamento
+let googleSyncChain = Promise.resolve();
+
+const GOOGLE_MODE_SCOPES = {
+  login: SCOPE_LOGIN,
+  drive: [...SCOPE_LOGIN, SCOPE_DRIVE_READ],
+  youtube: [...SCOPE_LOGIN, SCOPE_YOUTUBE_UPLOAD],
+};
+
+function googleRedirectUri(req) {
+  return config.googleRedirectUri || `${getBaseOrigin(req)}/api/auth/google/callback`;
+}
+
+function findGoogleConnection(username) {
+  return googleConnections.find((c) => c.username === username) || null;
+}
+
+function forgetGoogleDataForUser(username) {
+  googleConnections = googleConnections.filter((c) => c.username !== username);
+  googleSyncs = googleSyncs.filter((s) => s.username !== username);
+  googleAccessTokens.delete(username);
+  saveGoogleConnections();
+  saveGoogleSyncs();
+}
+
+// Gera um usuário válido a partir do e-mail do Google (ex.: maria.silva@gmail.com -> maria.silva)
+function usernameFromEmail(email) {
+  let base = String(email || '').split('@')[0].toLowerCase().replace(/[^a-z0-9._-]/g, '.').replace(/^[._-]+/, '').slice(0, 26);
+  if (base.length < 3) base = `user${base}`;
+  let candidate = base;
+  for (let i = 2; findUser(candidate); i += 1) candidate = `${base}${i}`;
+  return candidate;
+}
+
+function startGoogleOAuth(req, res, { mode, user, next }) {
+  const state = crypto.randomBytes(24).toString('base64url');
+  const { verifier, challenge } = createPkcePair();
+  for (const [k, v] of googleOAuthStates) if (v.exp < Date.now()) googleOAuthStates.delete(k);
+  googleOAuthStates.set(state, { mode, username: user?.username || '', next, verifier, exp: Date.now() + GOOGLE_STATE_TTL_MS });
+  const secure = isHttpsRequest(req) ? '; Secure' : '';
+  const url = buildAuthUrl({
+    clientId: config.googleClientId,
+    redirectUri: googleRedirectUri(req),
+    scopes: GOOGLE_MODE_SCOPES[mode],
+    state,
+    codeChallenge: challenge,
+    loginHint: user?.email || '',
+    offline: mode !== 'login',
+  });
+  res.writeHead(302, {
+    Location: url,
+    'Set-Cookie': `${GOOGLE_STATE_COOKIE}=${state}; Path=/api/auth/google; HttpOnly; SameSite=Lax; Max-Age=600${secure}`,
+    'Cache-Control': 'no-store',
+  });
+  res.end();
+}
+
+function redirectTo(res, location, clearStateCookie = true) {
+  const headers = { Location: location, 'Cache-Control': 'no-store' };
+  if (clearStateCookie) headers['Set-Cookie'] = `${GOOGLE_STATE_COOKIE}=; Path=/api/auth/google; HttpOnly; SameSite=Lax; Max-Age=0`;
+  res.writeHead(302, headers);
+  res.end();
+}
+
+// Login pelo Gmail: acha a conta pelo ID do Google; senão, por e-mail confiável; senão, cadastra.
+async function completeGoogleLogin(req, res, claims, next) {
+  if (!claims.email || !claims.emailVerified) return redirectTo(res, '/login?gerr=unverified');
+
+  let found = usersMemory.find((u) => u.googleSub === claims.sub) || null;
+  if (!found) {
+    const byEmail = usersMemory.find((u) => String(u.email || '').toLowerCase() === claims.email) || null;
+    if (byEmail) {
+      // Só vincula sozinho se o e-mail da conta foi confirmado (admin cadastrou ou já veio do Google).
+      // Cadastro com e-mail digitado não comprova posse: a pessoa entra com senha e conecta o Google.
+      if (!byEmail.emailVerified) return redirectTo(res, '/login?gerr=link-required');
+      byEmail.googleSub = claims.sub;
+      found = byEmail;
+    }
+  }
+
+  if (!found) {
+    if (config.signupMode === 'closed') return redirectTo(res, '/login?gerr=no-account');
+    found = {
+      username: usernameFromEmail(claims.email),
+      name: claims.name.slice(0, 80) || claims.email.split('@')[0],
+      email: claims.email,
+      emailVerified: true,
+      googleSub: claims.sub,
+      role: 'user',
+      status: config.signupMode === 'open' ? 'active' : 'pending',
+      passwordHash: '',
+      createdAt: new Date().toISOString(),
+    };
+    usersMemory.push(found);
+    saveUsersStore();
+    if (found.status === 'active') await ensureUserHome(found);
+    else notifyAdmins({ title: 'Novo cadastro pelo Google aguardando aprovação', body: `${found.name} (${found.email})` });
+  }
+
+  if (found.status === 'pending') return redirectTo(res, '/login?gerr=pending');
+  if (found.status !== 'active') return redirectTo(res, '/login?gerr=disabled');
+
+  found.lastLoginAt = new Date().toISOString();
+  saveUsersStore();
+  createSession(req, res, found);
+  const cookies = [res.getHeader('Set-Cookie'), `${GOOGLE_STATE_COOKIE}=; Path=/api/auth/google; HttpOnly; SameSite=Lax; Max-Age=0`];
+  res.writeHead(302, { Location: sanitizeNextPath(next), 'Set-Cookie': cookies, 'Cache-Control': 'no-store' });
+  res.end();
+}
+
+// Conexão com o Google (Drive e/ou YouTube): guarda o refresh token cifrado e vincula o login pelo Google à conta.
+// Com include_granted_scopes, o token novo carrega também as permissões concedidas antes.
+function completeGoogleConnect(res, user, claims, tokens, mode) {
+  const previous = findGoogleConnection(user.username);
+  const refreshToken = tokens.refresh_token || (previous ? decryptSecret(previous.refreshToken, googleTokenKey) : '');
+  const needed = mode === 'youtube' ? SCOPE_YOUTUBE_UPLOAD : SCOPE_DRIVE_READ;
+  if (!refreshToken) return redirectTo(res, '/?google=no-refresh');
+  if (!String(tokens.scope || '').includes(needed)) return redirectTo(res, `/?google=${mode === 'youtube' ? 'no-youtube-scope' : 'no-scope'}`);
+
+  googleConnections = googleConnections.filter((c) => c.username !== user.username);
+  googleConnections.push({
+    username: user.username,
+    sub: claims.sub,
+    email: claims.email,
+    refreshToken: encryptSecret(refreshToken, googleTokenKey),
+    scopes: String(tokens.scope || ''),
+    connectedAt: new Date().toISOString(),
+    status: 'ok',
+  });
+  saveGoogleConnections();
+  googleAccessTokens.set(user.username, { token: tokens.access_token, exp: Date.now() + (Number(tokens.expires_in) || 3000) * 1000 });
+
+  if (!user.googleSub && !usersMemory.some((u) => u.googleSub === claims.sub)) user.googleSub = claims.sub;
+  if (claims.emailVerified && String(user.email || '').toLowerCase() === claims.email) user.emailVerified = true;
+  saveUsersStore();
+  return redirectTo(res, mode === 'youtube' ? '/?google=youtube' : '/?google=connected');
+}
+
+// Conexões antigas (antes do YouTube) não guardavam os escopos: eram só do Drive
+function connectionHasScope(conn, scope) {
+  if (!conn || conn.status !== 'ok') return false;
+  return conn.scopes ? conn.scopes.split(' ').includes(scope) : scope === SCOPE_DRIVE_READ;
+}
+
+// Responde (sempre com redirect) às rotas /api/auth/google/start e /api/auth/google/callback
+async function handleGoogleOAuthRoutes(req, res, pathname, user, urlObj) {
+  if (req.method !== 'GET') return;
+
+  if (pathname === '/api/auth/google/start') {
+    const requested = urlObj.searchParams.get('mode');
+    const mode = GOOGLE_MODE_SCOPES[requested] ? requested : 'login';
+    if (!googleEnabled) return redirectTo(res, mode === 'login' ? '/login?gerr=disabled-google' : '/?google=disabled', false);
+    if (mode !== 'login' && !user) return redirectTo(res, '/login?next=%2F', false);
+    return startGoogleOAuth(req, res, { mode, user: mode === 'login' ? null : user, next: urlObj.searchParams.get('next') || '/' });
+  }
+
+  if (pathname === '/api/auth/google/callback') {
+    const stateParam = urlObj.searchParams.get('state') || '';
+    const pending = googleOAuthStates.get(stateParam);
+    googleOAuthStates.delete(stateParam);
+    const cookieState = parseCookies(req)[GOOGLE_STATE_COOKIE] || '';
+    const errorBase = pending && pending.mode !== 'login' ? '/?google=' : '/login?gerr=';
+    if (!pending || pending.exp < Date.now() || cookieState !== stateParam) return redirectTo(res, `${errorBase}expired`);
+    if (urlObj.searchParams.get('error')) return redirectTo(res, `${errorBase}cancelled`);
+
+    let claims;
+    let tokens;
+    try {
+      tokens = await exchangeCode({
+        clientId: config.googleClientId,
+        clientSecret: config.googleClientSecret,
+        redirectUri: googleRedirectUri(req),
+        code: urlObj.searchParams.get('code') || '',
+        codeVerifier: pending.verifier,
+      });
+      claims = readIdTokenClaims(tokens.id_token, config.googleClientId);
+    } catch (err) {
+      console.warn('[Garage Drive] Falha no retorno do Google:', err.message);
+      return redirectTo(res, `${errorBase}failed`);
+    }
+
+    if (pending.mode === 'login') return completeGoogleLogin(req, res, claims, pending.next);
+    if (!user || user.username !== pending.username) return redirectTo(res, '/login?gerr=expired');
+    return completeGoogleConnect(res, user, claims, tokens, pending.mode);
+  }
+}
+
+async function getGoogleAccessToken(username) {
+  const cached = googleAccessTokens.get(username);
+  if (cached && cached.exp - 60_000 > Date.now()) return cached.token;
+  const conn = findGoogleConnection(username);
+  if (!conn) throw new GoogleApiError('Google Drive não conectado.', 409, 'not_connected');
+  try {
+    const tokens = await refreshAccessToken({
+      clientId: config.googleClientId,
+      clientSecret: config.googleClientSecret,
+      refreshToken: decryptSecret(conn.refreshToken, googleTokenKey),
+    });
+    googleAccessTokens.set(username, { token: tokens.access_token, exp: Date.now() + (Number(tokens.expires_in) || 3000) * 1000 });
+    if (conn.status !== 'ok') {
+      conn.status = 'ok';
+      saveGoogleConnections();
+    }
+    return tokens.access_token;
+  } catch (err) {
+    if (err.code === 'invalid_grant') {
+      conn.status = 'expired';
+      saveGoogleConnections();
+      throw new GoogleApiError('O acesso ao Google Drive expirou ou foi revogado. Conecte de novo.', 409, 'reconnect');
+    }
+    throw err;
+  }
+}
+
+function manifestPath(syncId) {
+  return path.join(config.googleSyncsDir, `${syncId}.json`);
+}
+
+function loadManifest(syncId) {
+  try {
+    return JSON.parse(fs.readFileSync(manifestPath(syncId), 'utf8')).files || {};
+  } catch {
+    return {};
+  }
+}
+
+function saveManifest(syncId, files) {
+  fs.mkdirSync(config.googleSyncsDir, { recursive: true });
+  const tmp = `${manifestPath(syncId)}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ files }), { mode: 0o600 });
+  fs.renameSync(tmp, manifestPath(syncId));
+}
+
+function cleanDriveName(name) {
+  const cleaned = String(name || '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[\\/]/g, '-')
+    .trim()
+    .slice(0, 200);
+  return !cleaned || cleaned === '.' || cleaned === '..' ? '_' : cleaned;
+}
+
+// Envia um stream para o S3 em blocos de 20 MB (PUT simples se couber em um bloco)
+async function uploadStreamToS3(bucket, key, nodeStream, contentType) {
+  let buffered = [];
+  let bufferedBytes = 0;
+  let uploadId = '';
+  const parts = [];
+  let total = 0;
+
+  const flushPart = async () => {
+    const body = Buffer.concat(buffered, bufferedBytes);
+    buffered = [];
+    bufferedBytes = 0;
+    if (!uploadId) {
+      const initRes = await s3Request({ method: 'POST', bucket, key, queryParams: { uploads: '' }, headers: { 'content-type': contentType } });
+      if (initRes.status >= 400) throw parseS3Error(initRes);
+      uploadId = xmlTag(initRes.text, 'UploadId');
+    }
+    const partNumber = parts.length + 1;
+    const partRes = await s3Request({ method: 'PUT', bucket, key, queryParams: { partNumber: String(partNumber), uploadId }, body });
+    if (partRes.status >= 400) throw parseS3Error(partRes);
+    parts.push({ partNumber, etag: String(partRes.headers.etag || '').replace(/"/g, '') });
+  };
+
+  try {
+    for await (const chunk of nodeStream) {
+      buffered.push(chunk);
+      bufferedBytes += chunk.length;
+      total += chunk.length;
+      if (bufferedBytes >= MULTIPART_PART_SIZE) await flushPart();
+    }
+    if (!uploadId) {
+      const putRes = await s3Request({ method: 'PUT', bucket, key, headers: { 'content-type': contentType }, body: Buffer.concat(buffered, bufferedBytes) });
+      if (putRes.status >= 400) throw parseS3Error(putRes);
+      return total;
+    }
+    if (bufferedBytes > 0) await flushPart();
+    const completeXml =
+      '<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>' +
+      parts.map((p) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>"${p.etag}"</ETag></Part>`).join('') +
+      '</CompleteMultipartUpload>';
+    const compRes = await s3Request({ method: 'POST', bucket, key, queryParams: { uploadId }, headers: { 'content-type': 'application/xml' }, body: completeXml });
+    if (compRes.status >= 400) throw parseS3Error(compRes);
+    return total;
+  } catch (err) {
+    if (uploadId) await s3Request({ method: 'DELETE', bucket, key, queryParams: { uploadId } }).catch(() => {});
+    throw err;
+  }
+}
+
+// Percorre a pasta do Drive e lista os arquivos com o caminho relativo de destino
+async function collectDriveTree(accessToken, rootId, progress) {
+  const files = [];
+  const usedPaths = new Set();
+  const queue = [{ id: rootId, rel: '' }];
+  while (queue.length) {
+    const { id, rel } = queue.shift();
+    const children = await listDriveChildren(accessToken, id);
+    for (const item of children) {
+      if (isDriveFolder(item)) {
+        queue.push({ id: item.id, rel: `${rel}${cleanDriveName(item.name)}/` });
+        continue;
+      }
+      const how = describeDriveDownload(item);
+      if (how.kind === 'skip') continue;
+      let name = cleanDriveName(item.name);
+      if (how.ext && !name.toLowerCase().endsWith(how.ext)) name += how.ext;
+      let relPath = `${rel}${name}`;
+      if (usedPaths.has(relPath.toLowerCase())) {
+        // Drive aceita nomes repetidos na mesma pasta; no S3 a chave precisa ser única
+        const dot = name.lastIndexOf('.');
+        const suffix = ` (${item.id.slice(-6)})`;
+        relPath = `${rel}${dot > 0 ? `${name.slice(0, dot)}${suffix}${name.slice(dot)}` : `${name}${suffix}`}`;
+      }
+      usedPaths.add(relPath.toLowerCase());
+      files.push({ ...item, relPath, contentType: how.contentType });
+      progress.total = files.length;
+    }
+  }
+  return files;
+}
+
+// Itens escolhidos no Google Picker: arquivos soltos e pastas (com subpastas) para uma importação única
+async function collectPickedItems(accessToken, items, progress) {
+  const files = [];
+  for (const item of items) {
+    const meta = await getDriveFile(accessToken, item.id);
+    if (isDriveFolder(meta)) {
+      const inner = await collectDriveTree(accessToken, meta.id, progress);
+      const base = `${cleanDriveName(meta.name)}/`;
+      files.push(...inner.map((f) => ({ ...f, relPath: `${base}${f.relPath}` })));
+      continue;
+    }
+    const how = describeDriveDownload(meta);
+    if (how.kind === 'skip') continue;
+    let name = cleanDriveName(meta.name);
+    if (how.ext && !name.toLowerCase().endsWith(how.ext)) name += how.ext;
+    files.push({ ...meta, relPath: name, contentType: how.contentType });
+    progress.total = files.length;
+  }
+  return files;
+}
+
+async function runGoogleSync(sync) {
+  const progress = { running: true, startedAt: new Date().toISOString(), phase: 'scan', total: 0, done: 0, copied: 0, skipped: 0, failed: 0, bytes: 0, current: '', errors: [] };
+  googleSyncProgress.set(sync.id, progress);
+  let status = 'ok';
+  let errorMessage = '';
+  try {
+    const owner = findUser(sync.username);
+    if (!owner || owner.status !== 'active') throw new Error('A conta dona desta sincronização não está ativa.');
+    if (!canAccessPrefix(owner, sync.bucket, sync.prefix, 'write')) throw new Error('Você não tem mais permissão de escrita na pasta de destino.');
+
+    const token = await getGoogleAccessToken(sync.username);
+    const tree = sync.items ? await collectPickedItems(token, sync.items, progress) : await collectDriveTree(token, sync.driveFolderId, progress);
+    const manifest = loadManifest(sync.id);
+    progress.phase = 'copy';
+
+    let cursor = 0;
+    let sinceSave = 0;
+    const worker = async () => {
+      while (cursor < tree.length) {
+        const file = tree[cursor];
+        cursor += 1;
+        const key = `${sync.prefix}${file.relPath}`;
+        const prev = manifest[file.id];
+        if (prev && prev.modifiedTime === file.modifiedTime && prev.key === key) {
+          progress.skipped += 1;
+          progress.done += 1;
+          continue;
+        }
+        progress.current = file.relPath;
+        try {
+          if (!isSafeKey(key)) throw new Error('Nome de arquivo inválido.');
+          const accessToken = await getGoogleAccessToken(sync.username);
+          const download = await openDriveDownload(accessToken, file);
+          const size = await uploadStreamToS3(sync.bucket, key, Readable.fromWeb(download.body), file.contentType || guessMimeType(key));
+          manifest[file.id] = { key, modifiedTime: file.modifiedTime, size };
+          progress.copied += 1;
+          progress.bytes += size;
+          sinceSave += 1;
+          if (sinceSave >= 25) {
+            saveManifest(sync.id, manifest);
+            sinceSave = 0;
+          }
+        } catch (err) {
+          progress.failed += 1;
+          if (progress.errors.length < 20) progress.errors.push({ file: file.relPath, error: err.message });
+        }
+        progress.done += 1;
+      }
+    };
+    await Promise.all(Array.from({ length: GOOGLE_SYNC_CONCURRENCY }, worker));
+    saveManifest(sync.id, manifest);
+    if (progress.copied > 0) overviewCache.ts = 0;
+    if (progress.failed > 0) status = 'partial';
+  } catch (err) {
+    status = 'error';
+    errorMessage = err.message;
+  }
+
+  const current = googleSyncs.find((s) => s.id === sync.id);
+  if (current) {
+    current.lastRun = {
+      status,
+      error: errorMessage,
+      startedAt: progress.startedAt,
+      finishedAt: new Date().toISOString(),
+      total: progress.total,
+      copied: progress.copied,
+      skipped: progress.skipped,
+      failed: progress.failed,
+      bytes: progress.bytes,
+      errors: progress.errors,
+    };
+    saveGoogleSyncs();
+  }
+  googleSyncProgress.delete(sync.id);
+  if (status === 'error' || progress.copied > 0 || progress.failed > 0) {
+    notifyUser(sync.username, {
+      title: status === 'error' ? 'Sincronização com o Google Drive falhou' : `Google Drive: ${sync.driveFolderName}`,
+      body:
+        status === 'error'
+          ? errorMessage
+          : `${progress.copied} arquivo(s) copiado(s)${progress.failed ? `, ${progress.failed} com erro` : ''}.`,
+      path: `/#bucket=${encodeURIComponent(sync.bucket)}&prefix=${encodeURIComponent(sync.prefix)}`,
+      email: status === 'error',
+    });
+  }
+}
+
+// Uma sincronização por vez no servidor (protege banda e a cota da API do Google)
+function queueGoogleSync(sync) {
+  if (googleSyncProgress.has(sync.id)) return false;
+  googleSyncProgress.set(sync.id, { running: true, phase: 'queued', total: 0, done: 0, copied: 0, skipped: 0, failed: 0, bytes: 0, current: '', errors: [] });
+  googleSyncChain = googleSyncChain.then(() => runGoogleSync(sync)).catch((err) => console.error('[Garage Drive] Sincronização Google falhou:', err));
+  return true;
+}
+
+function startGoogleAutoSync() {
+  if (!googleEnabled || config.googleSyncMinutes <= 0) return;
+  const intervalMs = config.googleSyncMinutes * 60 * 1000;
+  setInterval(() => {
+    for (const sync of googleSyncs) {
+      if (!sync.autoSync || sync.items) continue;
+      const last = Date.parse(sync.lastRun?.startedAt || sync.createdAt || 0);
+      if (Date.now() - last >= intervalMs) queueGoogleSync(sync);
+    }
+  }, Math.min(intervalMs, 5 * 60 * 1000)).unref();
+}
+
+function publicSyncView(sync) {
+  return {
+    id: sync.id,
+    username: sync.username,
+    driveFolderId: sync.driveFolderId,
+    driveFolderName: sync.driveFolderName,
+    oneShot: Boolean(sync.items),
+    bucket: sync.bucket,
+    prefix: sync.prefix,
+    autoSync: Boolean(sync.autoSync),
+    createdAt: sync.createdAt,
+    lastRun: sync.lastRun || null,
+    progress: googleSyncProgress.get(sync.id) || null,
+  };
+}
+
+function sendGoogleError(res, err) {
+  const status = err instanceof GoogleApiError && err.status === 409 ? 409 : err.status === 404 ? 404 : 502;
+  sendJson(res, status, { error: err.message, code: err.code || '' });
+}
+
+// Rotas autenticadas da integração (/api/google/*)
+async function handleGoogleRoutes(req, res, pathname, user, urlObj) {
+  if (req.method === 'GET' && pathname === '/api/google/status') {
+    const conn = findGoogleConnection(user.username);
+    const syncs = googleSyncs.filter((s) => s.username === user.username).map(publicSyncView);
+    sendJson(res, 200, {
+      ok: true,
+      enabled: googleEnabled,
+      connected: Boolean(conn),
+      connection: conn
+        ? {
+            email: conn.email,
+            connectedAt: conn.connectedAt,
+            status: conn.status,
+            drive: connectionHasScope(conn, SCOPE_DRIVE_READ),
+            youtube: connectionHasScope(conn, SCOPE_YOUTUBE_UPLOAD),
+          }
+        : null,
+      pickerEnabled: Boolean(config.googlePickerApiKey),
+      youtubeJobs: youtubeJobs.filter((j) => j.username === user.username).slice(-10).reverse().map(publicYouTubeJob),
+      loginLinked: Boolean(user.googleSub),
+      autoSyncMinutes: config.googleSyncMinutes,
+      syncs,
+    });
+    return;
+  }
+
+  if (!googleEnabled) {
+    sendJson(res, 503, { error: 'A integração com o Google não está configurada neste servidor.' });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/google/disconnect') {
+    const conn = findGoogleConnection(user.username);
+    if (conn) {
+      try {
+        await revokeToken(decryptSecret(conn.refreshToken, googleTokenKey));
+      } catch {
+        // token ilegível ou já revogado: basta apagar
+      }
+    }
+    googleConnections = googleConnections.filter((c) => c.username !== user.username);
+    googleAccessTokens.delete(user.username);
+    saveGoogleConnections();
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  // Config do Google Picker: o token de acesso é da própria pessoa e vale por ~1 h
+  if (req.method === 'GET' && pathname === '/api/google/picker') {
+    if (!config.googlePickerApiKey) {
+      sendJson(res, 503, { error: 'O Google Picker não está configurado neste servidor.' });
+      return;
+    }
+    if (!connectionHasScope(findGoogleConnection(user.username), SCOPE_DRIVE_READ)) {
+      sendJson(res, 409, { error: 'Conecte o Google Drive primeiro.', code: 'not_connected' });
+      return;
+    }
+    try {
+      const accessToken = await getGoogleAccessToken(user.username);
+      sendJson(res, 200, {
+        ok: true,
+        apiKey: config.googlePickerApiKey,
+        appId: config.googleAppId || config.googleClientId.split('-')[0],
+        accessToken,
+      });
+    } catch (err) {
+      sendGoogleError(res, err);
+    }
+    return;
+  }
+
+  const driveRoute = pathname === '/api/google/folders' || (req.method === 'POST' && (pathname === '/api/google/syncs' || pathname === '/api/google/imports'));
+  if (driveRoute && !connectionHasScope(findGoogleConnection(user.username), SCOPE_DRIVE_READ)) {
+    sendJson(res, 409, { error: 'Conecte o Google Drive primeiro.', code: 'not_connected' });
+    return;
+  }
+
+  // Importação única de arquivos/pastas escolhidos no Google Picker
+  if (req.method === 'POST' && pathname === '/api/google/imports') {
+    const body = await readJsonBody(req);
+    const items = (Array.isArray(body.items) ? body.items : [])
+      .map((i) => ({ id: String(i?.id || ''), name: String(i?.name || '').slice(0, 200) }))
+      .filter((i) => DRIVE_ID_RE.test(i.id))
+      .slice(0, 200);
+    const bucket = String(body.bucket || '');
+    let prefix = String(body.prefix || '').replace(/^\/+/, '');
+    if (prefix && !prefix.endsWith('/')) prefix += '/';
+    if (!items.length) {
+      sendJson(res, 400, { error: 'Escolha ao menos um arquivo ou pasta.' });
+      return;
+    }
+    if (!bucket || !prefix || !isSafeKey(prefix) || !canAccessPrefix(user, bucket, prefix, 'write')) {
+      sendJson(res, 403, { error: 'Você não pode gravar na pasta de destino escolhida.' });
+      return;
+    }
+    const sync = {
+      id: crypto.randomBytes(8).toString('hex'),
+      username: user.username,
+      driveFolderId: '',
+      driveFolderName: items.length === 1 ? items[0].name || 'Importação' : `${items.length} itens do Google Drive`,
+      items,
+      bucket,
+      prefix,
+      autoSync: false,
+      createdAt: new Date().toISOString(),
+      lastRun: null,
+    };
+    googleSyncs.push(sync);
+    saveGoogleSyncs();
+    queueGoogleSync(sync);
+    sendJson(res, 201, { ok: true, sync: publicSyncView(sync) });
+    return;
+  }
+
+  // Navegador de pastas do Google Drive
+  if (req.method === 'GET' && pathname === '/api/google/folders') {
+    const parent = urlObj.searchParams.get('parent') || 'root';
+    if (!['root', 'shared', 'drives'].includes(parent) && !DRIVE_ID_RE.test(parent)) {
+      sendJson(res, 400, { error: 'Pasta inválida.' });
+      return;
+    }
+    try {
+      const token = await getGoogleAccessToken(user.username);
+      const folders =
+        parent === 'drives'
+          ? (await listSharedDrives(token)).map((d) => ({ id: d.id, name: d.name }))
+          : (await listDriveChildren(token, parent, { foldersOnly: true })).map((f) => ({ id: f.id, name: f.name }));
+      sendJson(res, 200, { ok: true, parent, folders });
+    } catch (err) {
+      sendGoogleError(res, err);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/google/syncs') {
+    const body = await readJsonBody(req);
+    const driveFolderId = String(body.driveFolderId || '');
+    const bucket = String(body.bucket || '');
+    let prefix = String(body.prefix || '').replace(/^\/+/, '');
+    if (prefix && !prefix.endsWith('/')) prefix += '/';
+    if (driveFolderId !== 'root' && (!DRIVE_ID_RE.test(driveFolderId) || ['shared', 'drives'].includes(driveFolderId))) {
+      sendJson(res, 400, { error: 'Escolha uma pasta do Google Drive.' });
+      return;
+    }
+    if (!bucket || !prefix || !isSafeKey(prefix) || !canAccessPrefix(user, bucket, prefix, 'write')) {
+      sendJson(res, 403, { error: 'Você não pode gravar na pasta de destino escolhida.' });
+      return;
+    }
+    if (googleSyncs.some((s) => s.username === user.username && s.driveFolderId === driveFolderId && s.bucket === bucket && s.prefix === prefix)) {
+      sendJson(res, 409, { error: 'Esta pasta do Drive já sincroniza para esse destino.' });
+      return;
+    }
+    let driveFolderName = 'Meu Drive';
+    try {
+      const token = await getGoogleAccessToken(user.username);
+      if (driveFolderId !== 'root') {
+        const meta = await getDriveFile(token, driveFolderId);
+        if (!isDriveFolder(meta)) {
+          sendJson(res, 400, { error: 'O item escolhido não é uma pasta.' });
+          return;
+        }
+        driveFolderName = meta.name;
+      }
+    } catch (err) {
+      sendGoogleError(res, err);
+      return;
+    }
+    const sync = {
+      id: crypto.randomBytes(8).toString('hex'),
+      username: user.username,
+      driveFolderId,
+      driveFolderName,
+      bucket,
+      prefix,
+      autoSync: body.autoSync !== false,
+      createdAt: new Date().toISOString(),
+      lastRun: null,
+    };
+    googleSyncs.push(sync);
+    saveGoogleSyncs();
+    queueGoogleSync(sync);
+    sendJson(res, 201, { ok: true, sync: publicSyncView(sync) });
+    return;
+  }
+
+  const syncMatch = pathname.match(/^\/api\/google\/syncs\/([a-f0-9]{16})(\/run)?$/);
+  const sync = syncMatch ? googleSyncs.find((s) => s.id === syncMatch[1]) : null;
+  if (!sync || (sync.username !== user.username && user.role !== 'admin')) {
+    sendJson(res, 404, { error: 'Sincronização não encontrada.' });
+    return;
+  }
+
+  if (req.method === 'POST' && syncMatch[2]) {
+    const queued = queueGoogleSync(sync);
+    sendJson(res, 202, { ok: true, queued, sync: publicSyncView(sync) });
+    return;
+  }
+
+  if (req.method === 'PATCH' && !syncMatch[2]) {
+    const body = await readJsonBody(req);
+    if (body.autoSync !== undefined) sync.autoSync = Boolean(body.autoSync);
+    saveGoogleSyncs();
+    sendJson(res, 200, { ok: true, sync: publicSyncView(sync) });
+    return;
+  }
+
+  if (req.method === 'DELETE' && !syncMatch[2]) {
+    // Remove só a regra de sincronização; os arquivos já copiados continuam no Drive
+    googleSyncs = googleSyncs.filter((s) => s.id !== sync.id);
+    saveGoogleSyncs();
+    fs.rmSync(manifestPath(sync.id), { force: true });
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  sendJson(res, 404, { error: 'Rota não encontrada.' });
+}
+
+// ---------------------------------------------------------------------------
+// 2c. YouTube (publicar vídeos), Gemini (resumo com IA) e Firebase (notificações push)
+// ---------------------------------------------------------------------------
+const YOUTUBE_PRIVACY = new Set(['private', 'unlisted', 'public']);
+const AI_RATE_PER_HOUR = 30;
+const pushServiceAccount = (() => {
+  try {
+    return loadServiceAccount(config.firebaseServiceAccountPath);
+  } catch (err) {
+    console.warn('[Garage Drive] Conta de serviço do Firebase inválida:', err.message);
+    return null;
+  }
+})();
+const pushEnabled = Boolean(config.firebaseWebConfig && config.firebaseVapidKey && pushServiceAccount);
+const geminiEnabled = Boolean(config.geminiApiKey);
+
+let youtubeJobs = readJsonStore(config.youtubeFilePath, 'jobs');
+let pushTokens = readJsonStore(config.pushFilePath, 'tokens');
+let aiSummaries = readJsonStore(config.aiFilePath, 'summaries');
+const saveYouTubeJobs = () => writeJsonStore(config.youtubeFilePath, 'jobs', youtubeJobs.slice(-500));
+const savePushTokens = () => writeJsonStore(config.pushFilePath, 'tokens', pushTokens);
+const saveAiSummaries = () => writeJsonStore(config.aiFilePath, 'summaries', aiSummaries.slice(-5000));
+const aiUsage = new Map(); // username -> [timestamps]
+
+// Jobs interrompidos por um restart não continuam: marca como falha para não ficarem "enviando" para sempre
+for (const job of youtubeJobs) {
+  if (job.status === 'queued' || job.status === 'uploading') {
+    job.status = 'error';
+    job.error = 'O servidor reiniciou durante o envio. Envie de novo.';
+  }
+}
+
+function getIntegrationsForUser(user) {
+  const conn = user ? findGoogleConnection(user.username) : null;
+  return {
+    googleLogin: googleEnabled,
+    googleDrive: googleEnabled && connectionHasScope(conn, SCOPE_DRIVE_READ),
+    email: emailReady(),
+    youtube: googleEnabled && connectionHasScope(conn, SCOPE_YOUTUBE_UPLOAD),
+    picker: googleEnabled && Boolean(config.googlePickerApiKey),
+    gemini: geminiEnabled,
+    push: pushEnabled,
+  };
+}
+
+// Avisa a pessoa por push (todos os navegadores) e por e-mail (se tiver e-mail e não tiver silenciado).
+// payload.email === false manda só o push. Falhas não interrompem o fluxo principal.
+function notifyUser(username, payload) {
+  const { title, body, path: linkPath = '/' } = payload;
+  if (payload.email !== false) emailUser(username, payload);
+  if (!pushEnabled) return;
+  const targets = pushTokens.filter((t) => t.username === username);
+  if (!targets.length) return;
+  const link = config.publicDriveUrl ? `${config.publicDriveUrl}${linkPath}` : '';
+  Promise.all(
+    targets.map(async (t) => {
+      try {
+        const out = await sendFcmNotification(pushServiceAccount, { token: t.token, title, body: String(body || '').slice(0, 240), link });
+        return out.unregistered ? t.token : null;
+      } catch (err) {
+        console.warn('[Garage Drive] Falha ao enviar push:', err.message);
+        return null;
+      }
+    })
+  ).then((dead) => {
+    const remove = new Set(dead.filter(Boolean));
+    if (remove.size) {
+      pushTokens = pushTokens.filter((t) => !remove.has(t.token));
+      savePushTokens();
+    }
+  });
+}
+
+// Avisos vindos de links públicos /s/: no máximo um a cada 2 min por link (evita spam de quem tem o link)
+const shareNotifyAt = new Map();
+function notifyShareOwner(share, payload) {
+  const last = shareNotifyAt.get(share.code) || 0;
+  if (Date.now() - last < 120_000) return;
+  shareNotifyAt.set(share.code, Date.now());
+  if (share.owner) notifyUser(share.owner, payload);
+  else notifyAdmins(payload);
+}
+
+function notifyAdmins(payload, exceptUsername = '') {
+  for (const admin of usersMemory.filter((u) => u.role === 'admin' && u.status === 'active' && u.username !== exceptUsername)) {
+    notifyUser(admin.username, payload);
+  }
+}
+
+// Dono de um arquivo dentro de um espaço pessoal (drive-users/<usuario>/...)
+function homeOwnerOf(bucket, key) {
+  if (bucket !== config.usersBucket) return null;
+  return findUser(String(key || '').split('/')[0]);
+}
+
+function publicYouTubeJob(job) {
+  return {
+    id: job.id,
+    bucket: job.bucket,
+    key: job.key,
+    title: job.title,
+    privacy: job.privacy,
+    status: job.status,
+    error: job.error || '',
+    bytes: job.bytes || 0,
+    size: job.size || 0,
+    videoId: job.videoId || '',
+    url: job.videoId ? `https://youtu.be/${job.videoId}` : '',
+    createdAt: job.createdAt,
+    finishedAt: job.finishedAt || null,
+  };
+}
+
+async function runYouTubeJob(job) {
+  job.status = 'uploading';
+  try {
+    const head = await s3Request({ method: 'HEAD', bucket: job.bucket, key: job.key });
+    if (head.status >= 400) throw new Error('O vídeo não foi encontrado no bucket.');
+    job.size = Number(head.headers['content-length'] || 0);
+    const contentType = String(head.headers['content-type'] || guessMimeType(job.key));
+    const token = await getGoogleAccessToken(job.username);
+    const uploadUrl = await startYouTubeUpload(token, {
+      title: job.title,
+      description: job.description,
+      tags: job.tags,
+      privacyStatus: job.privacy,
+      contentType,
+      size: job.size,
+    });
+    const obj = await s3Request({ method: 'GET', bucket: job.bucket, key: job.key, rawStream: true });
+    if (obj.status >= 400) throw new Error('Falha ao ler o vídeo no bucket.');
+    const video = await putYouTubeVideo(uploadUrl, obj.stream, {
+      size: job.size,
+      contentType,
+      onProgress: (sent) => {
+        job.bytes = sent;
+      },
+    });
+    job.videoId = video.id || '';
+    job.status = 'done';
+  } catch (err) {
+    job.status = 'error';
+    job.error = err.code === 'quotaExceeded' || err.code === 'uploadLimitExceeded' ? 'Cota diária do YouTube esgotada. Tente amanhã.' : err.message;
+  }
+  job.finishedAt = new Date().toISOString();
+  saveYouTubeJobs();
+  notifyUser(job.username, {
+    title: job.status === 'done' ? 'Vídeo publicado no YouTube' : 'Falha ao publicar no YouTube',
+    body: job.status === 'done' ? `${job.title} • https://youtu.be/${job.videoId}` : `${job.title}: ${job.error}`,
+    file: { bucket: job.bucket, key: job.key },
+    ctaLabel: 'Ver no Drive',
+  });
+}
+
+let youtubeChain = Promise.resolve();
+function queueYouTubeJob(job) {
+  youtubeChain = youtubeChain.then(() => runYouTubeJob(job)).catch((err) => console.error('[Garage Drive] Upload YouTube falhou:', err));
+}
+
+function aiKey(bucket, key) {
+  return `${bucket}/${key}`;
+}
+
+function isAiRateLimited(username) {
+  const now = Date.now();
+  const recent = (aiUsage.get(username) || []).filter((t) => now - t < 3600_000);
+  aiUsage.set(username, recent);
+  if (recent.length >= AI_RATE_PER_HOUR) return true;
+  recent.push(now);
+  return false;
+}
+
+// Tipos que o Gemini lê direto do arquivo (inline)
+function geminiMimeFor(key, contentType) {
+  const ct = String(contentType || guessMimeType(key)).split(';')[0].trim().toLowerCase();
+  if (/^(image|video|audio)\//.test(ct) || ct === 'application/pdf') return ct;
+  if (ct.startsWith('text/') || /\.(md|csv|tsv|json|txt|html?|xml|ya?ml|js|ts|py|sql|log)$/i.test(key)) return 'text/plain';
+  return '';
+}
+
+const AI_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    summary: { type: 'STRING', description: 'Resumo objetivo em português do Brasil, 2 a 4 frases.' },
+    tags: { type: 'ARRAY', items: { type: 'STRING' }, description: 'De 3 a 8 etiquetas curtas em português, minúsculas.' },
+    suggestedName: { type: 'STRING', description: 'Nome de arquivo descritivo em kebab-case, sem extensão.' },
+    youtubeTitle: { type: 'STRING', description: 'Se for vídeo: título curto para YouTube. Senão, vazio.' },
+    youtubeDescription: { type: 'STRING', description: 'Se for vídeo: descrição de 2 a 3 frases para YouTube. Senão, vazio.' },
+  },
+  required: ['summary', 'tags', 'suggestedName'],
+};
+
+async function handleIntegrationRoutes(req, res, pathname, user, urlObj) {
+  // ---------------- YouTube ----------------
+  if (pathname === '/api/youtube/uploads' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const bucket = String(body.bucket || '');
+    const key = String(body.key || '');
+    if (!canAccess(user, bucket, key, 'read')) return denyAccess(res);
+    if (!connectionHasScope(findGoogleConnection(user.username), SCOPE_YOUTUBE_UPLOAD)) {
+      return sendJson(res, 409, { error: 'Conecte o YouTube no painel do Google antes de publicar.', code: 'not_connected' });
+    }
+    if (detectCategory(key) !== 'video') return sendJson(res, 400, { error: 'Só vídeos podem ser publicados no YouTube.' });
+    const title = String(body.title || '').trim().slice(0, 100);
+    if (!title) return sendJson(res, 400, { error: 'Informe o título do vídeo.' });
+    const privacy = YOUTUBE_PRIVACY.has(body.privacy) ? body.privacy : config.youtubeDefaultPrivacy;
+    const job = {
+      id: crypto.randomBytes(8).toString('hex'),
+      username: user.username,
+      bucket,
+      key,
+      title,
+      description: String(body.description || '').slice(0, 5000),
+      tags: (Array.isArray(body.tags) ? body.tags : []).map((t) => String(t).slice(0, 40)).slice(0, 15),
+      privacy,
+      status: 'queued',
+      bytes: 0,
+      createdAt: new Date().toISOString(),
+    };
+    youtubeJobs.push(job);
+    saveYouTubeJobs();
+    queueYouTubeJob(job);
+    return sendJson(res, 202, { ok: true, job: publicYouTubeJob(job) });
+  }
+
+  if (pathname === '/api/youtube/uploads' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, jobs: youtubeJobs.filter((j) => j.username === user.username).slice(-20).reverse().map(publicYouTubeJob) });
+  }
+
+  // ---------------- Gemini ----------------
+  if (pathname === '/api/ai/summary') {
+    const bucket = urlObj.searchParams.get('bucket') || '';
+    const key = urlObj.searchParams.get('key') || '';
+    if (!canAccess(user, bucket, key, 'read')) return denyAccess(res);
+    const cached = aiSummaries.find((a) => a.id === aiKey(bucket, key)) || null;
+
+    if (req.method === 'GET') return sendJson(res, 200, { ok: true, enabled: geminiEnabled, summary: cached });
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'Método não permitido.' });
+    if (!geminiEnabled) return sendJson(res, 503, { error: 'A IA (Gemini) não está configurada neste servidor.' });
+
+    const head = await s3Request({ method: 'HEAD', bucket, key });
+    if (head.status >= 400) return sendJson(res, 404, { error: 'Arquivo não encontrado.' });
+    const etag = String(head.headers.etag || '').replace(/"/g, '');
+    if (cached && cached.etag === etag) return sendJson(res, 200, { ok: true, summary: cached });
+
+    const size = Number(head.headers['content-length'] || 0);
+    const mime = geminiMimeFor(key, head.headers['content-type']);
+    if (!mime) return sendJson(res, 400, { error: 'A IA ainda não lê este tipo de arquivo.' });
+    if (size > config.geminiMaxBytes) {
+      return sendJson(res, 400, { error: `Arquivo grande demais para o resumo com IA (máximo ${Math.round(config.geminiMaxBytes / 1048576)} MB).` });
+    }
+    if (isAiRateLimited(user.username)) return sendJson(res, 429, { error: 'Limite de resumos por hora atingido. Tente mais tarde.' });
+
+    const obj = await s3Request({ method: 'GET', bucket, key });
+    if (obj.status >= 400) throw parseS3Error(obj);
+    try {
+      const out = await geminiGenerateJson({
+        apiKey: config.geminiApiKey,
+        model: config.geminiModel,
+        mimeType: mime,
+        data: obj.body,
+        prompt: `Arquivo "${key.split('/').pop()}". Descreva o conteúdo para quem organiza arquivos de uma equipe criativa: o que é, para que serve e o que se destaca. Responda em português do Brasil.`,
+        schema: AI_SCHEMA,
+      });
+      const summary = {
+        id: aiKey(bucket, key),
+        etag,
+        summary: String(out.summary || '').slice(0, 2000),
+        tags: (Array.isArray(out.tags) ? out.tags : []).map((t) => String(t).slice(0, 40)).slice(0, 8),
+        suggestedName: String(out.suggestedName || '').slice(0, 120),
+        youtubeTitle: String(out.youtubeTitle || '').slice(0, 100),
+        youtubeDescription: String(out.youtubeDescription || '').slice(0, 2000),
+        model: config.geminiModel,
+        by: user.username,
+        createdAt: new Date().toISOString(),
+      };
+      aiSummaries = aiSummaries.filter((a) => a.id !== summary.id);
+      aiSummaries.push(summary);
+      saveAiSummaries();
+      return sendJson(res, 200, { ok: true, summary });
+    } catch (err) {
+      return sendJson(res, err.status === 429 ? 429 : 502, { error: err.status === 429 ? 'Cota gratuita do Gemini esgotada por agora. Tente em alguns minutos.' : err.message });
+    }
+  }
+
+  // ---------------- Notificações push (Firebase) ----------------
+  if (pathname === '/api/push/config' && req.method === 'GET') {
+    return sendJson(res, 200, {
+      ok: true,
+      enabled: pushEnabled,
+      firebase: pushEnabled ? config.firebaseWebConfig : null,
+      vapidKey: pushEnabled ? config.firebaseVapidKey : '',
+      subscribed: pushTokens.filter((t) => t.username === user.username).length,
+    });
+  }
+
+  if (pathname === '/api/push/subscribe' && (req.method === 'POST' || req.method === 'DELETE')) {
+    const body = await readJsonBody(req);
+    const token = String(body.token || '').trim();
+    if (!token || token.length > 4096) return sendJson(res, 400, { error: 'Token inválido.' });
+    pushTokens = pushTokens.filter((t) => t.token !== token);
+    if (req.method === 'POST') {
+      if (!pushEnabled) return sendJson(res, 503, { error: 'Notificações não configuradas neste servidor.' });
+      pushTokens.push({ token, username: user.username, userAgent: String(req.headers['user-agent'] || '').slice(0, 160), createdAt: new Date().toISOString() });
+      // no máximo 10 navegadores por pessoa
+      const mine = pushTokens.filter((t) => t.username === user.username);
+      if (mine.length > 10) pushTokens = pushTokens.filter((t) => t !== mine[0]);
+    }
+    savePushTokens();
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (pathname === '/api/push/test' && req.method === 'POST') {
+    notifyUser(user.username, { title: 'Notificações ativadas', body: 'Você vai receber avisos do Drive neste navegador.', email: false });
+    return sendJson(res, 200, { ok: true });
+  }
+
+  return sendJson(res, 404, { error: 'Rota não encontrada.' });
+}
+
+// Service worker do Firebase (precisa ficar na raiz do site e com a config pública do app web)
+function serveFirebaseServiceWorker(res) {
+  const sdk = 'https://www.gstatic.com/firebasejs/10.12.5';
+  const js = pushEnabled
+    ? `importScripts('${sdk}/firebase-app-compat.js');\nimportScripts('${sdk}/firebase-messaging-compat.js');\nfirebase.initializeApp(${JSON.stringify(config.firebaseWebConfig)});\nfirebase.messaging();\n`
+    : '// Notificações push desativadas neste servidor\n';
+  res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache', 'Service-Worker-Allowed': '/' });
+  res.end(js);
+}
+
+// ---------------------------------------------------------------------------
+// 2d. E-mail (SMTP + templates), Painel do Time e notificações diretas
+// ---------------------------------------------------------------------------
+const TEXT_EDIT_MAX_BYTES = 5 * 1024 * 1024;
+
+// Chave local do servidor para cifrar segredos guardados pelo painel (ex.: senha do SMTP)
+const serverSecretKey = (() => {
+  const file = path.join(config.dataDir, '.secret');
+  try {
+    if (!fs.existsSync(file)) fs.writeFileSync(file, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
+    return deriveTokenKey(fs.readFileSync(file, 'utf8').trim());
+  } catch (err) {
+    console.warn('[Garage Drive] Sem chave local para segredos:', err.message);
+    return deriveTokenKey(`${config.secretAccessKey}:fallback`);
+  }
+})();
+
+function readSettings() {
+  try {
+    return JSON.parse(fs.readFileSync(config.settingsFilePath, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function writeSettings(settings) {
+  const tmp = `${config.settingsFilePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(settings, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, config.settingsFilePath);
+}
+
+// SMTP salvo pelo admin no painel tem prioridade; senão vale o .env (SMTP_*)
+function getSmtpConfig() {
+  const saved = readSettings().smtp;
+  if (saved?.host) {
+    let pass = '';
+    try {
+      pass = saved.passEnc ? decryptSecret(saved.passEnc, serverSecretKey) : '';
+    } catch {
+      pass = '';
+    }
+    return { source: 'painel', host: saved.host, port: Number(saved.port) || 465, user: saved.user || '', pass, fromEmail: saved.fromEmail || saved.user, fromName: saved.fromName || config.appName };
+  }
+  if (config.smtpHost) {
+    return { source: 'env', host: config.smtpHost, port: config.smtpPort, user: config.smtpUser, pass: config.smtpPass, fromEmail: config.smtpFrom || config.smtpUser, fromName: config.smtpFromName || config.appName };
+  }
+  return null;
+}
+
+function emailReady() {
+  const smtp = getSmtpConfig();
+  return Boolean(smtp && smtp.host && smtp.fromEmail);
+}
+
+function appUrl(linkPath = '/') {
+  return `${config.publicDriveUrl || ''}${linkPath}`;
+}
+
+function fileDeepLink(bucket, key) {
+  const dir = key.includes('/') ? key.slice(0, key.lastIndexOf('/') + 1) : '';
+  return `/#bucket=${encodeURIComponent(bucket)}&prefix=${encodeURIComponent(dir)}&file=${encodeURIComponent(key)}`;
+}
+
+function escapeMailHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+function formatBytesPt(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${v.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} ${units[i]}`;
+}
+
+// Prévia do arquivo para o corpo do e-mail: imagem/vídeo viram JPEG inline (CID); texto vira trecho
+async function buildEmailFilePreview(bucket, key) {
+  const category = detectCategory(key);
+  const name = key.split('/').pop();
+  const head = await s3Request({ method: 'HEAD', bucket, key }).catch(() => null);
+  if (!head || head.status >= 400) return null;
+  const size = Number(head.headers['content-length'] || 0);
+  const preview = { name, size, category, link: appUrl(fileDeepLink(bucket, key)), image: null, snippet: '' };
+  try {
+    if (category === 'video') {
+      const thumbPath = await getOrCreateVideoThumbnail(bucket, key, String(head.headers.etag || '').replace(/"/g, ''));
+      preview.image = fs.readFileSync(thumbPath);
+    } else if (category === 'image' && size <= 25 * 1024 * 1024) {
+      const src = createPresignedUrl(bucket, key, 600, false, true);
+      preview.image = await new Promise((resolve) => {
+        execFile(
+          FFMPEG_BIN,
+          ['-v', 'error', '-i', src, '-vf', "scale='min(560,iw)':-2", '-frames:v', '1', '-f', 'image2', '-c:v', 'mjpeg', '-q:v', '4', 'pipe:1'],
+          { timeout: 20_000, maxBuffer: 8 * 1024 * 1024, encoding: 'buffer' },
+          (err, stdout) => resolve(!err && stdout?.length > 200 ? stdout : null)
+        );
+      });
+    } else if (category === 'code' || /\.(md|txt|csv|tsv|json|log|ya?ml|html?)$/i.test(key)) {
+      const obj = await s3Request({ method: 'GET', bucket, key, headers: { range: 'bytes=0-1999' } });
+      if (obj.status < 300) preview.snippet = obj.body.toString('utf8').slice(0, 700);
+    }
+  } catch {
+    // sem prévia: o e-mail segue só com o link
+  }
+  return preview;
+}
+
+// Template único da marca: cabeçalho, mensagem, cartão do arquivo com prévia e botão de ação
+function renderEmailTemplate({ heading, intro = '', message = '', details = [], file = null, cta = null, footer = '' }) {
+  const brand = escapeMailHtml(config.appName);
+  const paragraphs = String(message || '')
+    .split(/\n{2,}/)
+    .filter(Boolean)
+    .map((p) => `<p style="margin:0 0 14px;font-size:15px;line-height:1.6;color:#20133C">${escapeMailHtml(p).replace(/\n/g, '<br>')}</p>`)
+    .join('');
+  const detailRows = details
+    .map(([label, value]) => `<tr><td style="padding:6px 0;font-size:13px;color:#5E6173;width:38%">${escapeMailHtml(label)}</td><td style="padding:6px 0;font-size:13px;color:#0E002A;font-weight:600">${escapeMailHtml(value)}</td></tr>`)
+    .join('');
+  const fileCard = file
+    ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0 20px;border:1px solid #DEE1EA;border-radius:12px;overflow:hidden">
+        ${file.image ? `<tr><td style="background:#0E002A;text-align:center"><a href="${escapeMailHtml(file.link)}"><img src="cid:preview" alt="${escapeMailHtml(file.name)}" width="560" style="display:block;width:100%;max-width:560px;height:auto;border:0"></a></td></tr>` : ''}
+        ${file.snippet ? `<tr><td style="padding:14px 16px;background:#F6F7FB"><pre style="margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 Menlo,Consolas,monospace;color:#20133C">${escapeMailHtml(file.snippet)}${file.snippet.length >= 700 ? '\n…' : ''}</pre></td></tr>` : ''}
+        <tr><td style="padding:14px 16px">
+          <div style="font-size:14px;font-weight:700;color:#0E002A">${escapeMailHtml(file.name)}</div>
+          <div style="font-size:12px;color:#5E6173;margin-top:2px">${escapeMailHtml(formatBytesPt(file.size))}</div>
+        </td></tr>
+      </table>`
+    : '';
+  const button = cta?.url
+    ? `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 8px"><tr><td style="border-radius:10px;background:#0E002A"><a href="${escapeMailHtml(cta.url)}" style="display:inline-block;padding:13px 24px;font:600 15px Arial,sans-serif;color:#FFFFFF;text-decoration:none;border-radius:10px">${escapeMailHtml(cta.label)}</a></td></tr></table>`
+    : '';
+  const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeMailHtml(heading)}</title></head>
+<body style="margin:0;padding:0;background:#F6F7FB;font-family:Arial,Helvetica,sans-serif">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F6F7FB;padding:28px 12px"><tr><td align="center">
+  <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#FFFFFF;border-radius:16px;overflow:hidden;border:1px solid #DEE1EA">
+    <tr><td style="height:4px;background:linear-gradient(90deg,#FE00CD 0%,#7142E8 35%,#2F88F3 65%,#00DEFE 100%);background-color:#7142E8"></td></tr>
+    <tr><td style="padding:22px 28px 0;font:700 15px Arial,sans-serif;color:#0E002A">${brand}</td></tr>
+    <tr><td style="padding:18px 28px 8px">
+      <h1 style="margin:0 0 10px;font:700 22px/1.3 Arial,sans-serif;color:#0E002A">${escapeMailHtml(heading)}</h1>
+      ${intro ? `<p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#5E6173">${escapeMailHtml(intro)}</p>` : ''}
+      ${paragraphs}
+      ${detailRows ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 18px;border-top:1px solid #DEE1EA;border-bottom:1px solid #DEE1EA">${detailRows}</table>` : ''}
+      ${fileCard}
+      ${button}
+    </td></tr>
+    <tr><td style="padding:18px 28px 24px;font-size:12px;line-height:1.5;color:#5E6173;border-top:1px solid #F0F1F5">${escapeMailHtml(footer || `Você recebeu este aviso porque tem acesso ao ${config.appName}. Para parar de receber e-mails, desligue em: menu do avatar → Notificações por e-mail.`)}</td></tr>
+  </table>
+</td></tr></table></body></html>`;
+  const text = [
+    heading,
+    '',
+    intro,
+    message,
+    ...details.map(([l, v]) => `${l}: ${v}`),
+    file ? `\nArquivo: ${file.name} (${formatBytesPt(file.size)})\n${file.snippet || ''}` : '',
+    cta?.url ? `\n${cta.label}: ${cta.url}` : '',
+  ]
+    .filter((l) => l !== undefined)
+    .join('\n');
+  return { html, text };
+}
+
+let emailChain = Promise.resolve();
+// Envia um template para um endereço; fila serializada para não estourar o limite do provedor
+function sendTemplateEmail(to, subject, template, fileForPreview = null) {
+  const job = emailChain.then(async () => {
+    const smtp = getSmtpConfig();
+    if (!smtp) throw new Error('SMTP não configurado.');
+    const file = fileForPreview ? await buildEmailFilePreview(fileForPreview.bucket, fileForPreview.key) : null;
+    const { html, text } = renderEmailTemplate({ ...template, file });
+    await sendMail(smtp, {
+      from: smtp.fromEmail,
+      fromName: smtp.fromName,
+      to: [to],
+      subject,
+      html,
+      text,
+      inline: file?.image ? [{ cid: 'preview', contentType: 'image/jpeg', content: file.image, filename: 'preview.jpg' }] : [],
+    });
+  });
+  emailChain = job.catch(() => {});
+  return job;
+}
+
+function wantsEmail(user) {
+  return Boolean(user && user.status === 'active' && isValidEmail(user.email) && user.emailNotifications !== false && emailReady());
+}
+
+// Monta o e-mail padrão de uma notificação (mesmo conteúdo do push, com prévia do arquivo)
+function emailForNotification(payload) {
+  return {
+    heading: payload.title,
+    message: payload.body || '',
+    intro: payload.intro || '',
+    details: payload.details || [],
+    cta: { label: payload.ctaLabel || (payload.file ? 'Abrir arquivo' : `Abrir o ${config.appName}`), url: appUrl(payload.file ? fileDeepLink(payload.file.bucket, payload.file.key) : payload.path || '/') },
+  };
+}
+
+function emailUser(username, payload) {
+  const user = findUser(username);
+  if (!wantsEmail(user)) return Promise.resolve(false);
+  return sendTemplateEmail(user.email, payload.subject || payload.title, emailForNotification(payload), payload.file || null)
+    .then(() => true)
+    .catch((err) => {
+      console.warn(`[Garage Drive] Falha ao enviar e-mail para @${username}:`, err.message);
+      return false;
+    });
+}
+
+function publicSmtpView() {
+  const smtp = getSmtpConfig();
+  if (!smtp) return { configured: false, source: 'nenhum', host: '', port: 465, user: '', fromEmail: '', fromName: config.appName, hasPassword: false };
+  return { configured: true, source: smtp.source, host: smtp.host, port: smtp.port, user: smtp.user, fromEmail: smtp.fromEmail, fromName: smtp.fromName, hasPassword: Boolean(smtp.pass) };
+}
+
+// Métricas por pessoa: espaço ocupado, arquivos, status de revisão e últimos envios
+async function buildTeamReport() {
+  const overview = await buildOverview(false);
+  const homeObjects = overview.objects.filter((o) => o.bucket === config.usersBucket && !o.key.endsWith('/.keep') && !o.key.endsWith('/'));
+  const byUser = new Map();
+  for (const o of homeObjects) {
+    const owner = o.key.split('/')[0];
+    if (!byUser.has(owner)) byUser.set(owner, []);
+    byUser.get(owner).push(o);
+  }
+  const members = usersMemory.map((u) => {
+    const files = byUser.get(u.username) || [];
+    const review = { none: 0, pending: 0, changes: 0, approved: 0 };
+    const categories = {};
+    let bytes = 0;
+    let openComments = 0;
+    for (const f of files) {
+      bytes += f.size || 0;
+      review[f.reviewStatus || 'none'] = (review[f.reviewStatus || 'none'] || 0) + 1;
+      openComments += f.openCommentsCount || 0;
+      categories[f.category || 'other'] = (categories[f.category || 'other'] || 0) + 1;
+    }
+    const recent = [...files]
+      .sort((a, b) => String(b.lastModified).localeCompare(String(a.lastModified)))
+      .slice(0, 5)
+      .map((f) => ({ bucket: f.bucket, key: f.key, name: f.key.split('/').pop(), size: f.size, lastModified: f.lastModified, reviewStatus: f.reviewStatus || 'none', category: f.category }));
+    return {
+      ...publicUserView(u),
+      emailNotifications: u.emailNotifications !== false,
+      usage: { bytes, files: files.length, categories, lastUploadAt: recent[0]?.lastModified || null },
+      review,
+      openComments,
+      grantsGiven: grantsMemory.filter((g) => g.owner === u.username).length,
+      grantsReceived: grantsMemory.filter((g) => g.grantee === u.username).length,
+      googleConnected: Boolean(findGoogleConnection(u.username)),
+      pushDevices: pushTokens.filter((t) => t.username === u.username).length,
+      recent,
+    };
+  });
+  return {
+    members: members.sort((a, b) => b.usage.bytes - a.usage.bytes),
+    totals: { bytes: members.reduce((a, m) => a + m.usage.bytes, 0), files: members.reduce((a, m) => a + m.usage.files, 0), capacityBytes: config.capacityBytes },
+    emailReady: emailReady(),
+    pushReady: pushEnabled,
+  };
+}
+
+async function handleTeamRoutes(req, res, pathname, user, urlObj) {
+  // Preferência pessoal: receber ou não e-mails de notificação
+  if (pathname === '/api/auth/preferences' && req.method === 'PATCH') {
+    const body = await readJsonBody(req);
+    if (body.emailNotifications !== undefined) user.emailNotifications = Boolean(body.emailNotifications);
+    saveUsersStore();
+    return sendJson(res, 200, { ok: true, user: publicUserView(user) });
+  }
+
+  // Salvar arquivo de texto editado no navegador (md, txt, csv, json, código)
+  const textMatch = pathname.match(/^\/api\/buckets\/([^/]+)\/text$/);
+  if (textMatch && req.method === 'PUT') {
+    const bucket = decodeURIComponent(textMatch[1]);
+    const key = urlObj.searchParams.get('key') || '';
+    if (!key || !canAccess(user, bucket, key, 'write')) return denyAccess(res);
+    const body = await readJsonBody(req);
+    const content = String(body.content ?? '');
+    if (Buffer.byteLength(content, 'utf8') > TEXT_EDIT_MAX_BYTES) return sendJson(res, 413, { error: 'Arquivo grande demais para editar no navegador (máx. 5 MB).' });
+    // Controle de concorrência: só grava se ninguém mudou o arquivo desde que foi aberto
+    if (body.etag) {
+      const head = await s3Request({ method: 'HEAD', bucket, key });
+      const current = String(head.headers?.etag || '').replace(/"/g, '');
+      if (head.status < 300 && current && current !== String(body.etag).replace(/"/g, '')) {
+        return sendJson(res, 409, { error: 'Alguém alterou este arquivo depois que você abriu. Recarregue para ver a versão nova.' });
+      }
+    }
+    const putRes = await s3Request({ method: 'PUT', bucket, key, headers: { 'content-type': `${guessMimeType(key).split(';')[0]}; charset=utf-8` }, body: Buffer.from(content, 'utf8') });
+    if (putRes.status >= 400) throw parseS3Error(putRes);
+    overviewCache.ts = 0;
+    return sendJson(res, 200, { ok: true, etag: String(putRes.headers.etag || '').replace(/"/g, ''), size: Buffer.byteLength(content, 'utf8') });
+  }
+
+  if (!requireAdmin(user, res)) return;
+
+  if (pathname === '/api/admin/team' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, ...(await buildTeamReport()) });
+  }
+
+  // Notificação direta para pessoas do time (push + e-mail), com arquivo opcional
+  if (pathname === '/api/admin/notify' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const title = String(body.title || '').trim().slice(0, 120);
+    const message = String(body.message || '').trim().slice(0, 4000);
+    if (!title) return sendJson(res, 400, { error: 'Informe o assunto.' });
+    const all = body.usernames === 'all';
+    const targets = usersMemory.filter((u) => u.status === 'active' && (all || (Array.isArray(body.usernames) && body.usernames.includes(u.username))));
+    if (!targets.length) return sendJson(res, 400, { error: 'Escolha ao menos uma pessoa.' });
+    let file = null;
+    if (body.file?.bucket && body.file?.key) {
+      if (!canAccess(user, body.file.bucket, body.file.key, 'read')) return denyAccess(res);
+      file = { bucket: String(body.file.bucket), key: String(body.file.key) };
+    }
+    const channels = { push: body.channels?.push !== false, email: body.channels?.email !== false };
+    const payload = {
+      title,
+      body: message,
+      intro: `Mensagem de ${user.name || user.username}`,
+      file,
+      path: file ? fileDeepLink(file.bucket, file.key) : '/',
+    };
+    let pushed = 0;
+    const emailResults = [];
+    for (const t of targets) {
+      if (channels.push && pushTokens.some((p) => p.username === t.username)) {
+        notifyUser(t.username, { ...payload, email: false });
+        pushed += 1;
+      }
+      if (channels.email) {
+        // e-mail direto do admin ignora a preferência de silenciar avisos automáticos
+        if (isValidEmail(t.email) && emailReady()) {
+          emailResults.push(
+            sendTemplateEmail(t.email, title, emailForNotification(payload), file)
+              .then(() => ({ username: t.username, ok: true }))
+              .catch((err) => ({ username: t.username, ok: false, error: err.message }))
+          );
+        } else {
+          emailResults.push(Promise.resolve({ username: t.username, ok: false, error: isValidEmail(t.email) ? 'SMTP não configurado' : 'sem e-mail cadastrado' }));
+        }
+      }
+    }
+    const emails = await Promise.all(emailResults);
+    return sendJson(res, 200, { ok: true, pushed, emailed: emails.filter((e) => e.ok).length, failures: emails.filter((e) => !e.ok) });
+  }
+
+  if (pathname === '/api/admin/settings/smtp' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, smtp: publicSmtpView() });
+  }
+
+  if (pathname === '/api/admin/settings/smtp' && req.method === 'PUT') {
+    const body = await readJsonBody(req);
+    const host = String(body.host || '').trim();
+    const port = Number(body.port) || 465;
+    const smtpUser = String(body.user || '').trim();
+    const fromEmail = String(body.fromEmail || smtpUser).trim();
+    if (!host || !/^[a-zA-Z0-9.-]+$/.test(host)) return sendJson(res, 400, { error: 'Servidor SMTP inválido.' });
+    if (!isValidEmail(fromEmail)) return sendJson(res, 400, { error: 'E-mail do remetente inválido.' });
+    const settings = readSettings();
+    const previousPass = getSmtpConfig()?.pass || '';
+    const pass = body.pass ? String(body.pass) : previousPass;
+    settings.smtp = { host, port, user: smtpUser, passEnc: pass ? encryptSecret(pass, serverSecretKey) : '', fromEmail, fromName: String(body.fromName || config.appName).trim().slice(0, 80), updatedAt: new Date().toISOString(), updatedBy: user.username };
+    writeSettings(settings);
+    return sendJson(res, 200, { ok: true, smtp: publicSmtpView() });
+  }
+
+  if (pathname === '/api/admin/settings/smtp/test' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const to = String(body.to || user.email || '').trim();
+    if (!isValidEmail(to)) return sendJson(res, 400, { error: 'Informe um e-mail para o teste.' });
+    try {
+      await sendTemplateEmail(to, `Teste de e-mail do ${config.appName}`, {
+        heading: 'O envio de e-mails está funcionando',
+        message: `Este é um teste enviado por ${user.name || user.username}. A partir de agora o ${config.appName} avisa por e-mail sobre pastas compartilhadas, aprovações e mensagens do time.`,
+        cta: { label: `Abrir o ${config.appName}`, url: appUrl('/') },
+      });
+      return sendJson(res, 200, { ok: true, to });
+    } catch (err) {
+      return sendJson(res, 502, { error: `Falha no envio: ${err.message}` });
+    }
+  }
+
+  return sendJson(res, 404, { error: 'Rota não encontrada.' });
 }
 
 // ---------------------------------------------------------------------------
@@ -2280,7 +3781,13 @@ function sanitizeNextPath(raw) {
 }
 
 // Rotas de autenticação e administração de contas (/api/auth/*, /api/admin/*, /api/users, /api/grants)
-async function handleAccountRoutes(req, res, pathname, user) {
+async function handleAccountRoutes(req, res, pathname, user, urlObj) {
+  if (pathname.startsWith('/api/auth/google/')) {
+    await handleGoogleOAuthRoutes(req, res, pathname, user, urlObj);
+    if (!res.headersSent) sendJson(res, 404, { error: 'Rota não encontrada.' });
+    return true;
+  }
+
   if (req.method === 'POST' && pathname === '/api/auth/login') {
     const body = await readJsonBody(req);
     const username = String(body.username || '').trim().toLowerCase();
@@ -2360,6 +3867,7 @@ async function handleAccountRoutes(req, res, pathname, user) {
     };
     usersMemory.push(created);
     saveUsersStore();
+    if (status === 'pending') notifyAdmins({ title: 'Novo cadastro aguardando aprovação', body: `${created.name} (@${created.username})` });
     if (status === 'active') {
       await ensureUserHome(created);
       createSession(req, res, created);
@@ -2383,13 +3891,14 @@ async function handleAccountRoutes(req, res, pathname, user) {
   }
 
   if (req.method === 'GET' && pathname === '/api/auth/me') {
-    sendJson(res, 200, { ok: true, user: publicUserView(user), signupMode: config.signupMode });
+    sendJson(res, 200, { ok: true, user: publicUserView(user), signupMode: config.signupMode, integrations: getIntegrationsForUser(user) });
     return true;
   }
 
   if (req.method === 'POST' && pathname === '/api/auth/password') {
     const body = await readJsonBody(req);
-    if (!verifyPassword(String(body.currentPassword || ''), user.passwordHash)) {
+    // Conta criada pelo Google ainda sem senha: define a primeira sem pedir a atual
+    if (user.passwordHash && !verifyPassword(String(body.currentPassword || ''), user.passwordHash)) {
       sendJson(res, 400, { error: 'Senha atual incorreta.' });
       return true;
     }
@@ -2476,6 +3985,16 @@ async function handleAccountRoutes(req, res, pathname, user) {
         createdAt: new Date().toISOString(),
       };
       grantsMemory.push(grant);
+      notifyUser(grant.grantee, {
+        title: `${user.name || user.username} compartilhou uma pasta com você`,
+        body: `${grant.prefix.replace(/\/+$/, '').split('/').pop() || grant.bucket} • ${grant.permission === 'write' ? 'pode editar' : 'somente leitura'}`,
+        path: `/#bucket=${encodeURIComponent(grant.bucket)}&prefix=${encodeURIComponent(grant.prefix)}`,
+        ctaLabel: 'Abrir pasta',
+        details: [
+          ['Compartilhado por', user.name || user.username],
+          ['Permissão', grant.permission === 'write' ? 'Pode editar e enviar' : 'Pode ver e baixar'],
+        ],
+      });
       created.push(grant);
     }
     if (created.length === 0) {
@@ -2546,13 +4065,34 @@ async function handleAccountRoutes(req, res, pathname, user) {
         email: String(body.email || '').trim().slice(0, 120),
         role: body.role === 'admin' ? 'admin' : 'user',
         status: 'active',
+        emailVerified: Boolean(String(body.email || '').trim()),
         passwordHash: hashPassword(body.password),
         createdAt: new Date().toISOString(),
       };
       usersMemory.push(created);
       saveUsersStore();
       await ensureUserHome(created);
-      sendJson(res, 201, { ok: true, user: publicUserView(created) });
+      let inviteSent = false;
+      let inviteError = '';
+      if (body.sendInvite && isValidEmail(created.email)) {
+        try {
+          await sendTemplateEmail(created.email, `Seu acesso ao ${config.appName}`, {
+            heading: `Bem-vindo ao ${config.appName}, ${created.name.split(' ')[0]}`,
+            intro: `${user.name || user.username} criou o seu acesso.`,
+            message: 'Você tem um espaço pessoal para seus arquivos, pode receber pastas compartilhadas pelo time e entregar arquivos por link. Troque a senha no primeiro acesso (menu do avatar → Trocar senha).',
+            details: [
+              ['Usuário', created.username],
+              ['Senha inicial', String(body.password)],
+              ...(googleEnabled ? [['Ou entre com o Google', created.email]] : []),
+            ],
+            cta: { label: 'Entrar agora', url: appUrl('/login') },
+          });
+          inviteSent = true;
+        } catch (err) {
+          inviteError = err.message;
+        }
+      }
+      sendJson(res, 201, { ok: true, user: publicUserView(created), inviteSent, inviteError });
       return true;
     }
 
@@ -2577,7 +4117,15 @@ async function handleAccountRoutes(req, res, pathname, user) {
         }
         const wasActive = target.status === 'active';
         target.status = body.status;
-        if (target.status === 'active' && !wasActive) await ensureUserHome(target);
+        if (target.status === 'active' && !wasActive) {
+          await ensureUserHome(target);
+          notifyUser(target.username, {
+            title: 'Seu acesso foi aprovado',
+            body: `Você já pode entrar no ${config.appName} com o seu usuário @${target.username}${target.googleSub ? ' ou com o Google' : ''}.`,
+            path: '/login',
+            ctaLabel: 'Entrar agora',
+          });
+        }
         if (target.status !== 'active') sessionsMemory = sessionsMemory.filter((s) => s.username !== target.username);
       }
       if (body.role !== undefined) {
@@ -2594,6 +4142,8 @@ async function handleAccountRoutes(req, res, pathname, user) {
           return true;
         }
         target.email = String(body.email).trim().slice(0, 120);
+        target.emailVerified = Boolean(target.email); // definido pelo admin
+        if (!target.email) delete target.googleSub;
       }
       if (body.password) {
         const pwErr = validatePasswordStrength(body.password);
@@ -2622,6 +4172,7 @@ async function handleAccountRoutes(req, res, pathname, user) {
       saveUsersStore();
       saveSessionsStore();
       saveGrantsStore();
+      forgetGoogleDataForUser(target.username);
       sendJson(res, 200, { ok: true });
       return true;
     }
@@ -2644,7 +4195,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         service: 'garage-drive',
-        version: '2.4.0',
+        version: '2.5.0',
         appName: config.appName,
         configured: Boolean(config.accessKeyId && config.secretAccessKey),
       });
@@ -2671,12 +4222,56 @@ const server = http.createServer(async (req, res) => {
 
     // Branding público para a tela de login
     if (req.method === 'GET' && pathname === '/api/public/brand') {
-      sendJson(res, 200, { ok: true, appName: config.appName, subtitle: config.brandSubtitle, signupMode: config.signupMode });
+      sendJson(res, 200, {
+        ok: true,
+        appName: config.appName,
+        subtitle: config.brandSubtitle,
+        signupMode: config.signupMode,
+        googleLogin: googleEnabled,
+      });
+      return;
+    }
+
+    const isTeamRoute =
+      pathname === '/api/admin/team' ||
+      pathname === '/api/admin/notify' ||
+      pathname.startsWith('/api/admin/settings/') ||
+      pathname === '/api/auth/preferences' ||
+      /^\/api\/buckets\/[^/]+\/text$/.test(pathname);
+    if (isTeamRoute) {
+      if (!user) {
+        sendJson(res, 401, { error: 'Sessão expirada. Faça login novamente.' });
+        return;
+      }
+      await handleTeamRoutes(req, res, pathname, user, urlObj);
       return;
     }
 
     if (pathname.startsWith('/api/auth/') || pathname.startsWith('/api/admin/') || pathname === '/api/users' || pathname.startsWith('/api/grants')) {
-      await handleAccountRoutes(req, res, pathname, user);
+      await handleAccountRoutes(req, res, pathname, user, urlObj);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/firebase-messaging-sw.js') {
+      serveFirebaseServiceWorker(res);
+      return;
+    }
+
+    if (pathname.startsWith('/api/youtube/') || pathname.startsWith('/api/ai/') || pathname.startsWith('/api/push/')) {
+      if (!user) {
+        sendJson(res, 401, { error: 'Sessão expirada. Faça login novamente.' });
+        return;
+      }
+      await handleIntegrationRoutes(req, res, pathname, user, urlObj);
+      return;
+    }
+
+    if (pathname.startsWith('/api/google/')) {
+      if (!user) {
+        sendJson(res, 401, { error: 'Sessão expirada. Faça login novamente.' });
+        return;
+      }
+      await handleGoogleRoutes(req, res, pathname, user, urlObj);
       return;
     }
 
@@ -2810,6 +4405,8 @@ const server = http.createServer(async (req, res) => {
         }
         if (req.method === 'POST' && subStep === 'status') {
           const review = setFileReviewStatus(bucket, key, String(body.status || 'pending'), body.author || '');
+          const verb = { approved: 'aprovou', changes: 'pediu ajustes em', pending: 'marcou como pendente' }[review?.status];
+          if (verb) notifyShareOwner(share, { title: `${String(body.author || 'Cliente').slice(0, 40)} ${verb} ${key.split('/').pop()}`, body: `Pelo link ${share.title || `/s/${share.code}`}.`, file: { bucket, key } });
           sendJson(res, 200, { ok: true, review });
           return;
         }
@@ -2819,6 +4416,7 @@ const server = http.createServer(async (req, res) => {
             text: body.text,
             timestampSec: body.timestampSec,
           });
+          notifyShareOwner(share, { title: `Novo comentário em ${key.split('/').pop()}`, body: `${String(body.author || 'Cliente').slice(0, 40)}: ${String(body.text || '')}`, file: { bucket, key } });
           sendJson(res, 201, { ok: true, ...out });
           return;
         }
@@ -3752,7 +5350,8 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(config.port, config.host, () => {
   bootstrapAccounts().catch((err) => console.error('[Garage Drive] Falha ao preparar contas:', err.message));
-  console.log(`\n  ${config.appName} v2.4 pronto em: http://${config.host}:${config.port}`);
+  startGoogleAutoSync();
+  console.log(`\n  ${config.appName} v2.5 pronto em: http://${config.host}:${config.port}`);
   console.log(`  Endpoint S3 interno:     ${config.endpoint} (região: ${config.region})`);
   console.log(`  Endpoint S3 público:     ${config.publicEndpoint}`);
   console.log(`  Diretório de estado:     ${config.dataDir}`);

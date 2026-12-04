@@ -268,6 +268,13 @@ async function loadBrand() {
       $('auth-app-name-mobile').textContent = brand.appName;
     }
     if (brand.subtitle) $('auth-kicker').textContent = brand.subtitle;
+    if (brand.googleLogin) {
+      const google = `/api/auth/google/start?mode=login&next=${encodeURIComponent(nextPath)}`;
+      document.querySelectorAll('[data-google-login]').forEach((n) => {
+        n.classList.remove('hidden');
+        if (n.tagName === 'A') n.href = google;
+      });
+    }
     if (brand.signupMode === 'closed') {
       $('tab-signup').classList.add('hidden');
       tabs.classList.add('hidden');
@@ -280,7 +287,31 @@ async function loadBrand() {
   }
 }
 
+// Retorno do login pelo Google com erro (/login?gerr=...)
+const GOOGLE_ERRORS = {
+  pending: ['Cadastro recebido. Assim que o administrador aprovar, é só entrar com o Google de novo.', 'attention'],
+  disabled: ['Esta conta está desativada. Fale com o administrador.', 'error'],
+  'no-account': ['Não existe conta para este e-mail do Google e o cadastro público está fechado. Peça acesso ao administrador.', 'attention'],
+  'link-required': ['Já existe uma conta com este e-mail. Entre com usuário e senha e conecte o Google no menu da sua conta.', 'attention'],
+  unverified: ['O Google não confirmou este e-mail. Use outra conta do Google.', 'error'],
+  cancelled: ['Login com Google cancelado.', 'attention'],
+  expired: ['O login com Google expirou. Tente de novo.', 'attention'],
+  failed: ['Não foi possível entrar com o Google. Tente de novo.', 'error'],
+  'disabled-google': ['O login com Google não está ativo neste servidor.', 'error'],
+};
+
+function showGoogleError() {
+  const params = new URLSearchParams(window.location.search);
+  const entry = GOOGLE_ERRORS[params.get('gerr')];
+  if (!entry) return;
+  setAlert('login-alert', entry[0], entry[1]);
+  params.delete('gerr');
+  const qs = params.toString();
+  window.history.replaceState(null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
+}
+
 startNetworkAnimation($('auth-canvas'));
 loadBrand();
+showGoogleError();
 if (window.location.hash === '#cadastro') showView('signup');
 else $('login-username').focus();

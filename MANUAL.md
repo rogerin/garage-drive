@@ -1,4 +1,4 @@
-# Manual de Uso — Garage Drive (v2.4)
+# Manual de Uso — Garage Drive (v2.5)
 
 Guia prático completo para aproveitar todos os recursos de produtividade do **Garage Drive**.
 
@@ -108,3 +108,56 @@ Transforme cada link `/s/:code` e a gaveta lateral do Drive em uma sala completa
 4. **Compartilhados comigo:** as pastas que outras pessoas abriram para você aparecem na barra lateral, cada uma com o nome de quem compartilhou. Você continua no seu ambiente: favoritos e pastas abertas são só seus.
 5. **Menu do avatar (canto inferior esquerdo):** *Pastas que compartilhei* (remover acessos ou sair de uma pasta recebida), *Trocar senha* e *Sair*.
 6. **Administrador:** vê todos os buckets e projetos e usa *Gerenciar usuários* para aprovar cadastros, adicionar pessoas (a senha inicial é copiada para enviar), desativar, tornar admin, redefinir senha ou excluir o acesso. Excluir um usuário não apaga os arquivos do espaço dele.
+
+## 10. Entrar com Google e Sincronizar com o Google Drive (v2.5)
+
+> As seções 11 a 13 também são da v2.5.
+
+1. **Entrar com Google:** na tela de login, clique em **Entrar com Google** e escolha sua conta do Gmail.
+   - Se o administrador já tinha cadastrado você com esse e-mail, você cai direto no seu espaço.
+   - Se é a primeira vez, a conta é criada e segue a regra de cadastro do servidor (aguardar aprovação ou entrar direto).
+   - Quem se cadastrou digitando o e-mail entra primeiro com a senha e conecta o Google no menu da conta. Depois disso, o botão do Google também passa a funcionar.
+2. **Senha:** contas criadas pelo Google começam sem senha. Para entrar também com usuário e senha, use **Criar senha** no menu do avatar.
+3. **Conectar o Google Drive:** abra o menu do avatar → **Google Drive** → **Conectar Google Drive** e autorize o acesso. A permissão é só de leitura: nada é alterado no seu Google Drive.
+4. **Nova sincronização:**
+   - Navegue por *Meu Drive*, *Compartilhados comigo* ou *Drives compartilhados*, entre na pasta desejada e confira o destino. O padrão é `Minhas Pastas/Google Drive/<pasta>`.
+   - Clique em **Sincronizar esta pasta**.
+   - A primeira cópia começa na hora, e o progresso aparece na própria janela.
+5. **Como a sincronização funciona:**
+   - Arquivos novos ou alterados no Google Drive são copiados para cá. O que não mudou é pulado.
+   - Nada é apagado de nenhum dos lados.
+   - Documentos, Planilhas e Apresentações do Google viram `.docx`, `.xlsx` e `.pptx`. Formulários e atalhos são ignorados.
+   - Com **Automática** marcada, a pasta sincroniza sozinha no intervalo definido pelo servidor (padrão: a cada 1 hora).
+   - *Sincronizar agora* força uma rodada.
+   - *Remover* apaga só a regra: os arquivos já copiados continuam aqui.
+6. **Desconectar:** no mesmo painel, **Desconectar** revoga o acesso no Google e pausa as sincronizações. Se o acesso expirar, aparece o aviso **Reconectar**.
+
+## 11. Painel do Time, E-mail e Avisos Diretos (admin, v2.5)
+
+1. **Painel do time** (menu do avatar → *Painel do time*): mostra, para cada pessoa, o espaço ocupado, a quantidade de arquivos, os status de revisão (em revisão, ajustes, aprovados), as pastas compartilhadas e recebidas, o último acesso e os últimos arquivos (clique para abrir). *Ver arquivos* abre o espaço da pessoa.
+2. **Cadastrar pessoa:** *+ Cadastrar pessoa* → preencha nome, usuário, e-mail e senha. Com *Enviar convite por e-mail* marcado, a pessoa recebe o acesso no e-mail. Sem e-mail, os dados de acesso são copiados para você enviar.
+3. **Notificar:** no painel do time (uma pessoa ou *Notificar o time*) ou no painel de um arquivo (*Notificar time*). Escreva assunto e mensagem e escolha e-mail e/ou notificação no navegador. Com arquivo, o e-mail leva a prévia (imagem, capa do vídeo ou trecho do texto) e um botão que abre o arquivo direto no Drive.
+4. **Configurar e-mail (SMTP):** servidor, porta (465 com TLS ou 587 com STARTTLS), usuário, senha e remetente. Use *Enviar teste* antes de salvar. A senha nunca volta para a tela.
+5. **Avisos automáticos por e-mail:** pasta compartilhada com você, cadastro aguardando aprovação (para os admins), acesso aprovado, aprovação, ajuste ou comentário de cliente em link `/s/`, sincronização com falha e vídeo publicado no YouTube. Cada pessoa pode desligar em *Notificações por e-mail* no menu do avatar.
+
+## 12. Prévias e Edição de Documentos (v2.5)
+
+1. **Prévias no painel lateral:**
+   - Markdown aparece formatado.
+   - Word (`.docx`) aparece como documento.
+   - Planilhas (`.xlsx`, `.xls`, `.ods`, `.csv`) aparecem como tabela, com abas e as primeiras 500 linhas.
+2. **Editar:** em `.md`, `.txt`, `.csv`, `.json`, `.yml`, `.html` e arquivos de código de até 5 MB, clique em **✎ Editar** (só aparece onde você pode gravar).
+   - O Markdown mostra a prévia ao vivo ao lado.
+   - `⌘S` / `Ctrl+S` salva.
+   - Se outra pessoa salvou o arquivo depois que você abriu, o Drive avisa em vez de sobrescrever.
+3. Word e planilhas são só para leitura no navegador: para editar, baixe o arquivo ou use o Google Drive.
+
+## 13. YouTube, Resumo com IA e Notificações no Navegador (v2.5)
+
+1. **YouTube:** no painel *Google Drive e YouTube*, conecte o canal.
+   - Abra um vídeo, clique em **Publicar no YouTube**, defina título, descrição e visibilidade (*Sugerir com IA* preenche para você) e publique.
+   - O progresso aparece no mesmo painel.
+2. **Resumo com IA:** no painel de um arquivo, **✦ Resumo com IA** gera resumo, etiquetas e um nome de arquivo sugerido (clique para copiar). O resumo fica guardado até o arquivo mudar.
+3. **Google Picker:** em *Nova sincronização*, **Escolher com o Google Picker** abre o seletor do Google. Uma pasta vira sincronização; arquivos soltos viram importação única.
+4. **Notificações no navegador:** menu do avatar → **Ativar notificações** e permita no navegador. Você recebe um aviso de teste na hora.
+
