@@ -134,6 +134,19 @@ export function subscribePush(token) {
   return sendJsonRequest('/api/push/subscribe', 'POST', { token });
 }
 
+// Chaves de API para agentes de IA (prompt da skill de envio e backup)
+export function fetchAgentTokens() {
+  return requestJson('/api/agent/tokens');
+}
+
+export function createAgentToken(body) {
+  return sendJsonRequest('/api/agent/tokens', 'POST', body);
+}
+
+export function revokeAgentToken(id) {
+  return requestJson(`/api/agent/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
 // Painel do time, avisos diretos, SMTP, preferências e edição de texto
 export function fetchTeamReport() {
   return requestJson('/api/admin/team');

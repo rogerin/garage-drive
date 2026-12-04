@@ -161,3 +161,22 @@ Transforme cada link `/s/:code` e a gaveta lateral do Drive em uma sala completa
 3. **Google Picker:** em *Nova sincronização*, **Escolher com o Google Picker** abre o seletor do Google. Uma pasta vira sincronização; arquivos soltos viram importação única.
 4. **Notificações no navegador:** menu do avatar → **Ativar notificações** e permita no navegador. Você recebe um aviso de teste na hora.
 
+## 14. Prompt para IA: envio organizado e backup (v2.5)
+
+1. No menu do avatar (ou em *Minhas Pastas*), clique em **✦ Prompt para IA**, dê um nome para a chave (ex.: "Claude no MacBook") e clique em **Gerar chave e prompt**.
+2. Copie o prompt (ou baixe o `.md`) e cole no Claude Code, Codex ou outro agente com terminal.
+   - O agente cria uma skill com o nome do seu drive (ex.: `garage-drive`) e guarda a chave fora da skill.
+   - Depois faz um envio de teste em `_teste-ia/`.
+3. A partir daí, peça coisas como:
+   - "manda esses arquivos para o projeto X";
+   - "faz backup desta pasta".
+   O agente organiza em `Projetos/<projeto>/<AAAA-MM>/<tipo>/`, `Entregas/` ou `Backups/<origem>/<AAAA>/` e confere o envio.
+4. **Segurança:** a chave só lista, envia, cria pastas e baixa dentro da sua pasta. Ela não apaga, não move e não compartilha nada. Em *Suas chaves* você vê o último uso e revoga uma chave na hora.
+
+## 15. Compartilhar arquivo, pasta ou bucket com pessoas (v2.5)
+
+- **Arquivo:** no painel do arquivo, use **Compartilhar com pessoa**. A pessoa vê só aquele arquivo em *Compartilhados comigo*: clique e ele abre com a prévia.
+- **Pasta:** use **Compartilhar com pessoas** na pasta ou no cartão dela. A pessoa recebe a pasta com as subpastas.
+- **Bucket inteiro** (só admin): abra o bucket na raiz e use **Compartilhar bucket**.
+- Em todos os casos você escolhe *pode ver e baixar* ou *pode editar e enviar*, e a pessoa recebe aviso por e-mail (com prévia, no caso de arquivo) e push.
+

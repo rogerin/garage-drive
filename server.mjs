@@ -199,6 +199,7 @@ const config = {
   smtpFrom: getEnv('SMTP_FROM', ''),
   smtpFromName: getEnv('SMTP_FROM_NAME', ''),
   settingsFilePath: path.join(dataDir, 'settings.json'),
+  agentTokensFilePath: path.join(dataDir, 'api-tokens.json'),
 };
 
 const MULTIPART_PART_SIZE = 20 * 1024 * 1024; // 20 MB (seguro atrás do Cloudflare Free 100 MB)
@@ -510,14 +511,21 @@ function isSafeKey(key) {
 
 // Raízes acessíveis: admin vê tudo; usuário vê o próprio espaço + pastas compartilhadas com ele
 function getAccessRoots(user) {
+  // Chave de API: só a pasta para a qual foi criada, mesmo que a dona seja admin
+  if (user?.apiRoot) return [{ ...user.apiRoot, permission: 'write', source: 'api' }];
   if (!user || user.role === 'admin') return null;
   const roots = [{ ...getUserHome(user), permission: 'write', source: 'home' }];
   for (const g of grantsMemory) {
     if (g.grantee === user.username) {
-      roots.push({ bucket: g.bucket, prefix: g.prefix, permission: g.permission, source: 'grant', grantId: g.id });
+      roots.push({ bucket: g.bucket, prefix: g.prefix, permission: g.permission, source: 'grant', grantId: g.id, kind: grantKind(g) });
     }
   }
   return roots;
+}
+
+// Compartilhamento interno: 'file' (só aquele arquivo), 'folder' (pasta e subpastas) ou 'bucket' (bucket inteiro)
+function grantKind(g) {
+  return g.kind || (g.prefix ? 'folder' : 'bucket');
 }
 
 function canAccess(user, bucket, key, need = 'read') {
@@ -526,7 +534,7 @@ function canAccess(user, bucket, key, need = 'read') {
   if (!bucket || !isSafeKey(key)) return false;
   const k = String(key || '');
   return getAccessRoots(user).some(
-    (r) => r.bucket === bucket && k.startsWith(r.prefix) && (need === 'read' || r.permission === 'write')
+    (r) => r.bucket === bucket && (r.kind === 'file' ? k === r.prefix : k.startsWith(r.prefix)) && (need === 'read' || r.permission === 'write')
   );
 }
 
@@ -534,7 +542,10 @@ function canAccess(user, bucket, key, need = 'read') {
 function canAccessPrefix(user, bucket, prefix, need = 'read') {
   const p = String(prefix || '');
   if (user?.role === 'admin') return true;
-  if (!p) return false;
+  if (!p) {
+    // raiz do bucket: só quem recebeu o bucket inteiro
+    return (getAccessRoots(user) || []).some((r) => r.bucket === bucket && r.prefix === '' && r.kind !== 'file' && (need === 'read' || r.permission === 'write'));
+  }
   return canAccess(user, bucket, p.endsWith('/') ? p : `${p}/`, need);
 }
 
@@ -2040,6 +2051,216 @@ async function handleTeamRoutes(req, res, pathname, user, urlObj) {
     } catch (err) {
       return sendJson(res, 502, { error: `Falha no envio: ${err.message}` });
     }
+  }
+
+  return sendJson(res, 404, { error: 'Rota não encontrada.' });
+}
+
+// ---------------------------------------------------------------------------
+// 2e. Chaves de API para agentes de IA (envio organizado e backup)
+// ---------------------------------------------------------------------------
+const AGENT_TOKEN_PREFIX = 'gdk_';
+const AGENT_MAX_TOKENS_PER_USER = 10;
+// Tudo o que uma chave pode fazer: ver quem é, listar, enviar, criar pasta e baixar. Nunca apagar, mover ou compartilhar.
+const AGENT_ALLOWED_ROUTES = [
+  ['GET', /^\/api\/agent\/(whoami|files)$/],
+  ['POST', /^\/api\/buckets\/[^/]+\/(upload|folder)$/],
+  ['POST', /^\/api\/buckets\/[^/]+\/multipart\/(init|complete|abort)$/],
+  ['PUT', /^\/api\/buckets\/[^/]+\/multipart\/part$/],
+  ['GET', /^\/api\/buckets\/[^/]+\/object$/],
+];
+
+let agentTokens = readJsonStore(config.agentTokensFilePath, 'tokens');
+const saveAgentTokens = () => writeJsonStore(config.agentTokensFilePath, 'tokens', agentTokens);
+let agentTokensDirtyAt = 0;
+
+function agentTokenHash(token) {
+  return sha256Hex(`gd-agent:${token}`);
+}
+
+function publicAgentToken(t) {
+  return { id: t.id, name: t.name, bucket: t.bucket, prefix: t.prefix, createdAt: t.createdAt, lastUsedAt: t.lastUsedAt || null, hint: t.hint };
+}
+
+// Resolve "Authorization: Bearer gdk_..." para uma cópia restrita do usuário, presa à pasta da chave
+function getAgentUser(req) {
+  const auth = String(req.headers.authorization || '');
+  if (!auth.startsWith(`Bearer ${AGENT_TOKEN_PREFIX}`)) return null;
+  const hash = agentTokenHash(auth.slice(7).trim());
+  const record = agentTokens.find((t) => t.tokenHash === hash);
+  if (!record) return { invalid: true };
+  const owner = findUser(record.username);
+  if (!owner || owner.status !== 'active') return { invalid: true };
+  record.lastUsedAt = new Date().toISOString();
+  if (Date.now() - agentTokensDirtyAt > 60_000) {
+    agentTokensDirtyAt = Date.now();
+    saveAgentTokens();
+  }
+  return { user: { ...owner, role: 'user', apiRoot: { bucket: record.bucket, prefix: record.prefix }, apiTokenId: record.id } };
+}
+
+function isAgentRouteAllowed(method, pathname) {
+  return AGENT_ALLOWED_ROUTES.some(([m, re]) => m === method && re.test(pathname));
+}
+
+// Prompt pronto para a pessoa colar na IA e gerar a skill de envio organizado + backup
+function buildAgentPrompt({ user, token, bucket, prefix, baseUrl }) {
+  const app = config.appName;
+  const enc = (k) => encodeURIComponent(k);
+  // nome da skill e da variável derivados do nome do app (ex.: "Garage Drive" -> garage-drive / GARAGE_DRIVE_TOKEN)
+  const slug = app.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'drive';
+  const envVar = `${slug.toUpperCase().replace(/-/g, '_')}_TOKEN`;
+  return `# Criar a skill "${app}: enviar arquivos e fazer backup"
+
+Você é um agente com acesso ao terminal (Claude Code, Codex ou similar). Crie para mim uma **skill reutilizável** que envia arquivos de forma organizada e faz backups no **${app}**, o drive da minha equipe. Siga tudo abaixo, teste no final e me mostre o resultado.
+
+## 1. Acesso (guarde com segurança)
+
+- Endereço: \`${baseUrl}\`
+- Bucket: \`${bucket}\`
+- Pasta raiz permitida: \`${prefix}\` (a chave só enxerga e grava aqui dentro)
+- Dona da chave: ${user.name || user.username} (@${user.username})
+- Chave de API (Bearer): \`${token}\`
+
+Regras da chave:
+- Salve a chave **fora da skill**, em \`~/.config/${slug}/token\` com \`chmod 600\` (ou na variável de ambiente \`${envVar}\`). **Nunca** escreva a chave no SKILL.md, em scripts, em repositórios Git ou em logs.
+- A chave **não apaga, não move e não compartilha** nada (o servidor responde 403). Isso é proposital: backups nunca são destruídos por engano.
+- Se a chave vazar, eu revogo no ${app} (menu do avatar → Prompt para IA) e gero outra.
+
+## 2. API do ${app}
+
+Todas as chamadas usam o cabeçalho \`Authorization: Bearer <chave>\`. Chaves de objeto (\`key\`) vão com URL-encode e **sempre começam com \`${prefix}\`**.
+
+| Ação | Requisição |
+|---|---|
+| Quem sou / limites | \`GET ${baseUrl}/api/agent/whoami\` |
+| Listar arquivos | \`GET ${baseUrl}/api/agent/files?prefix=${enc(prefix)}<subpasta>\` → \`{ files: [{ key, size, lastModified, etag }] }\` |
+| Criar pasta | \`POST ${baseUrl}/api/buckets/${bucket}/folder\` com JSON \`{"path": "${prefix}Projetos/exemplo"}\` |
+| Enviar arquivo até 90 MB | \`POST ${baseUrl}/api/buckets/${bucket}/upload?key=<key>\` com o arquivo no corpo (\`--data-binary @arquivo\`) e \`X-File-Content-Type: <mime>\` |
+| Enviar arquivo maior (multipart) | 1) \`POST .../api/buckets/${bucket}/multipart/init\` JSON \`{"key","contentType"}\` → \`{uploadId, partSize}\` · 2) para cada parte de 20 MB: \`PUT .../multipart/part?key=<key>&uploadId=<id>&partNumber=<n>\` com os bytes → \`{etag}\` · 3) \`POST .../multipart/complete\` JSON \`{"key","uploadId","parts":[{"partNumber","etag"}]}\` · em erro: \`POST .../multipart/abort\` JSON \`{"key","uploadId"}\` |
+| Baixar (conferir/restaurar) | \`GET ${baseUrl}/api/buckets/${bucket}/object?key=<key>&download=1\` |
+
+Limites: cada requisição passa por um proxy com teto de 100 MB, por isso acima de 90 MB use **sempre** o multipart em partes de 20 MB. Faça até 3 novas tentativas com espera crescente em erros 5xx ou de rede.
+
+Exemplo (arquivo pequeno):
+\`\`\`bash
+curl -fsS -X POST \\
+  -H "Authorization: Bearer $${envVar}" \\
+  -H "X-File-Content-Type: application/pdf" \\
+  --data-binary @proposta.pdf \\
+  "${baseUrl}/api/buckets/${bucket}/upload?key=${enc(`${prefix}Projetos/cliente-x/2026-12/documentos/proposta.pdf`)}"
+\`\`\`
+
+## 3. Padrão de organização (obrigatório)
+
+\`\`\`
+${prefix}
+├── Projetos/<cliente-ou-projeto>/<AAAA-MM>/<tipo>/<arquivo>
+├── Entregas/<cliente>/<AAAA-MM-DD>_<assunto>/<arquivos>
+├── Backups/<origem>/<AAAA>/<AAAA-MM-DD_HHMM>_<origem>.tar.gz   (+ .sha256 e .manifest.json)
+└── _entrada/<AAAA-MM-DD>/   (quando eu não disser onde guardar)
+\`\`\`
+
+- \`<tipo>\`: \`videos\`, \`imagens\`, \`documentos\`, \`audios\`, \`planilhas\`, \`apresentacoes\`, \`codigo\`, \`outros\` (decida pela extensão).
+- Nomes em **kebab-case**, minúsculos, sem acentos nem espaços (\`Relatório Final.PDF\` → \`relatorio-final.pdf\`). Preserve a extensão.
+- Datas sempre no formato ISO (\`AAAA-MM-DD\`).
+- **Nunca sobrescreva**: liste o destino antes; se o nome já existir com tamanho diferente, salve como \`<nome>-v2\`, \`-v3\`…; se for idêntico (mesmo tamanho), pule e avise.
+- Se o projeto/cliente não estiver claro, pergunte antes de enviar.
+
+## 4. Rotina de backup
+
+1. Compacte a pasta de origem em \`.tar.gz\` (no Windows pode ser \`.zip\`), ignorando \`node_modules\`, \`.git\` (pergunte se devo incluir), \`.DS_Store\`, \`dist\`, \`build\`, \`.cache\`, \`__pycache__\` e arquivos \`.env\`/segredos.
+2. Gere \`<arquivo>.sha256\` e um \`<arquivo>.manifest.json\` com: origem (caminho e máquina), data/hora, tamanho, quantidade de arquivos e as exclusões aplicadas.
+3. Envie os três arquivos para \`${prefix}Backups/<origem>/<AAAA>/\` (multipart se passar de 90 MB).
+4. **Confira**: liste a pasta e compare o tamanho enviado com o local. Se divergir, reenvie.
+5. Apague só o arquivo temporário local (nunca a origem) e me mostre: o que foi salvo, o tamanho e o link \`${baseUrl}/#bucket=${bucket}&prefix=<pasta>\`.
+6. Retenção: a chave não apaga nada. Se houver mais de 10 backups da mesma origem, apenas me avise para eu limpar no ${app}.
+
+## 5. O que a skill deve ter
+
+- \`SKILL.md\` com frontmatter (\`name: ${slug}\`, \`description\` com gatilhos como "enviar para o drive", "salvar no ${app}", "fazer backup", "subir arquivos", "guardar entrega"). Para Claude Code, crie em \`~/.claude/skills/${slug}/\`.
+- Um script \`scripts/drive.sh\` (bash + curl; use \`split\` ou python3 só para o multipart) com os comandos: \`whoami\`, \`ls <subpasta>\`, \`upload <arquivo> <destino>\`, \`send <arquivos...> --projeto <nome>\` (aplica o padrão de organização) e \`backup <pasta> --origem <nome>\`.
+- O script lê a chave de \`${envVar}\` ou de \`~/.config/${slug}/token\` e falha com mensagem clara se não achar.
+- Mensagens em português do Brasil.
+
+## 6. Teste final (faça agora)
+
+1. \`whoami\` → deve mostrar @${user.username} e a pasta \`${prefix}\`.
+2. Crie um arquivo de teste pequeno e envie para \`${prefix}_teste-ia/<AAAA-MM-DD>/teste.txt\`.
+3. Liste \`${prefix}_teste-ia/\` e confirme o tamanho.
+4. Me mostre a skill criada (caminho dos arquivos) e o resultado de cada passo.
+`;
+}
+
+async function handleAgentRoutes(req, res, pathname, user, urlObj) {
+  // Rotas usadas pela própria chave
+  if (req.method === 'GET' && pathname === '/api/agent/whoami') {
+    if (!user.apiRoot) return sendJson(res, 400, { error: 'Use uma chave de API (Authorization: Bearer gdk_...).' });
+    return sendJson(res, 200, {
+      ok: true,
+      username: user.username,
+      name: user.name || user.username,
+      bucket: user.apiRoot.bucket,
+      prefix: user.apiRoot.prefix,
+      limits: { singleUploadMaxBytes: 90 * 1024 * 1024, multipartPartSize: MULTIPART_PART_SIZE },
+      can: ['listar', 'enviar', 'criar pasta', 'baixar'],
+      cannot: ['apagar', 'mover', 'compartilhar'],
+    });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/agent/files') {
+    const root = user.apiRoot || getUserHome(user);
+    const prefix = String(urlObj.searchParams.get('prefix') || root.prefix).replace(/^\/+/, '');
+    const bucket = urlObj.searchParams.get('bucket') || root.bucket;
+    if (!isSafeKey(prefix) || !canAccess(user, bucket, prefix.endsWith('/') || !prefix ? `${prefix}x` : prefix, 'read')) return denyAccess(res);
+    const all = await listObjectsInBucket(bucket, prefix);
+    const files = all.slice(0, 5000).map((o) => ({ key: o.key, size: o.size, lastModified: o.lastModified, etag: o.etag }));
+    return sendJson(res, 200, { ok: true, bucket, prefix, truncated: all.length > 5000, files });
+  }
+
+  // Gestão das chaves (só com sessão no navegador, nunca com a própria chave)
+  if (user.apiRoot) return sendJson(res, 403, { error: 'Chaves de API não gerenciam outras chaves.' });
+
+  if (req.method === 'GET' && pathname === '/api/agent/tokens') {
+    return sendJson(res, 200, { ok: true, tokens: agentTokens.filter((t) => t.username === user.username).map(publicAgentToken), home: getUserHome(user) });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/agent/tokens') {
+    const body = await readJsonBody(req);
+    const home = getUserHome(user);
+    const bucket = String(body.bucket || home.bucket);
+    let prefix = String(body.prefix ?? home.prefix).replace(/^\/+/, '');
+    if (prefix && !prefix.endsWith('/')) prefix += '/';
+    if (!prefix || !isSafeKey(prefix) || !canAccessPrefix(user, bucket, prefix, 'write')) {
+      return sendJson(res, 403, { error: 'Você não pode gravar na pasta escolhida para a chave.' });
+    }
+    if (agentTokens.filter((t) => t.username === user.username).length >= AGENT_MAX_TOKENS_PER_USER) {
+      return sendJson(res, 400, { error: `Limite de ${AGENT_MAX_TOKENS_PER_USER} chaves. Revogue uma antiga antes.` });
+    }
+    const token = `${AGENT_TOKEN_PREFIX}${crypto.randomBytes(32).toString('base64url')}`;
+    const record = {
+      id: crypto.randomBytes(8).toString('hex'),
+      username: user.username,
+      name: String(body.name || 'IA').trim().slice(0, 60) || 'IA',
+      bucket,
+      prefix,
+      tokenHash: agentTokenHash(token),
+      hint: `${token.slice(0, 8)}…${token.slice(-4)}`,
+      createdAt: new Date().toISOString(),
+    };
+    agentTokens.push(record);
+    saveAgentTokens();
+    const prompt = buildAgentPrompt({ user, token, bucket, prefix, baseUrl: getBaseOrigin(req) });
+    return sendJson(res, 201, { ok: true, token, prompt, key: publicAgentToken(record) });
+  }
+
+  const delMatch = pathname.match(/^\/api\/agent\/tokens\/([a-f0-9]{16})$/);
+  if (req.method === 'DELETE' && delMatch) {
+    const target = agentTokens.find((t) => t.id === delMatch[1]);
+    if (!target || (target.username !== user.username && user.role !== 'admin')) return sendJson(res, 404, { error: 'Chave não encontrada.' });
+    agentTokens = agentTokens.filter((t) => t.id !== target.id);
+    saveAgentTokens();
+    return sendJson(res, 200, { ok: true });
   }
 
   return sendJson(res, 404, { error: 'Rota não encontrada.' });
@@ -3940,25 +4161,27 @@ async function handleAccountRoutes(req, res, pathname, user, urlObj) {
   if (req.method === 'POST' && pathname === '/api/grants') {
     const body = await readJsonBody(req);
     const bucket = String(body.bucket || '').trim();
-    let prefix = String(body.prefix || '').trim().replace(/^\/+/, '');
-    if (prefix && !prefix.endsWith('/')) prefix += '/';
+    const fileKey = String(body.key || '').trim().replace(/^\/+/, '');
+    let prefix = fileKey || String(body.prefix || '').trim().replace(/^\/+/, '');
+    if (!fileKey && prefix && !prefix.endsWith('/')) prefix += '/';
+    const kind = fileKey ? 'file' : prefix ? 'folder' : 'bucket';
     const permission = body.permission === 'write' ? 'write' : 'read';
     const grantees = (Array.isArray(body.grantees) ? body.grantees : [body.grantee])
       .map((g) => String(g || '').trim().toLowerCase())
       .filter(Boolean);
-    if (!isValidBucketName(bucket) || !isSafeKey(prefix)) {
-      sendJson(res, 400, { error: 'Pasta inválida.' });
+    if (!isValidBucketName(bucket) || !isSafeKey(prefix) || (kind === 'file' && fileKey.endsWith('/'))) {
+      sendJson(res, 400, { error: 'Arquivo ou pasta inválido.' });
       return true;
     }
-    // Usuário comum só compartilha pastas do próprio espaço (não pode repassar o que recebeu)
+    // Usuário comum só compartilha o que está no próprio espaço (não pode repassar o que recebeu); bucket inteiro só o admin
     const ownHome = getUserHome(user);
-    const ownsFolder = user.role === 'admin' || (bucket === ownHome.bucket && prefix.startsWith(ownHome.prefix));
-    if (!ownsFolder) {
-      sendJson(res, 403, { error: 'Você só pode compartilhar pastas do seu próprio espaço.' });
+    const ownsTarget = user.role === 'admin' || (bucket === ownHome.bucket && prefix.startsWith(ownHome.prefix));
+    if (!ownsTarget) {
+      sendJson(res, 403, { error: 'Você só pode compartilhar arquivos e pastas do seu próprio espaço.' });
       return true;
     }
-    if (!prefix && user.role !== 'admin') {
-      sendJson(res, 400, { error: 'Escolha uma pasta para compartilhar.' });
+    if (kind === 'bucket' && user.role !== 'admin') {
+      sendJson(res, 403, { error: 'Só o administrador compartilha um bucket inteiro.' });
       return true;
     }
     if (grantees.length === 0) {
@@ -3969,7 +4192,7 @@ async function handleAccountRoutes(req, res, pathname, user, urlObj) {
     for (const username of grantees) {
       const target = findUser(username);
       if (!target || target.status !== 'active' || target.username === user.username) continue;
-      const existing = grantsMemory.find((g) => g.bucket === bucket && g.prefix === prefix && g.grantee === target.username);
+      const existing = grantsMemory.find((g) => g.bucket === bucket && g.prefix === prefix && grantKind(g) === kind && g.grantee === target.username);
       if (existing) {
         existing.permission = permission;
         created.push(existing);
@@ -3979,17 +4202,21 @@ async function handleAccountRoutes(req, res, pathname, user, urlObj) {
         id: crypto.randomBytes(8).toString('hex'),
         bucket,
         prefix,
+        kind,
         owner: user.username,
         grantee: target.username,
         permission,
         createdAt: new Date().toISOString(),
       };
       grantsMemory.push(grant);
+      const what = { file: 'um arquivo', folder: 'uma pasta', bucket: 'um bucket inteiro' }[kind];
+      const label = kind === 'file' ? fileKey.split('/').pop() : kind === 'bucket' ? grant.bucket : grant.prefix.replace(/\/+$/, '').split('/').pop();
       notifyUser(grant.grantee, {
-        title: `${user.name || user.username} compartilhou uma pasta com você`,
-        body: `${grant.prefix.replace(/\/+$/, '').split('/').pop() || grant.bucket} • ${grant.permission === 'write' ? 'pode editar' : 'somente leitura'}`,
-        path: `/#bucket=${encodeURIComponent(grant.bucket)}&prefix=${encodeURIComponent(grant.prefix)}`,
-        ctaLabel: 'Abrir pasta',
+        title: `${user.name || user.username} compartilhou ${what} com você`,
+        body: `${label} • ${grant.permission === 'write' ? 'pode editar' : 'somente leitura'}`,
+        path: kind === 'file' ? fileDeepLink(grant.bucket, fileKey) : `/#bucket=${encodeURIComponent(grant.bucket)}&prefix=${encodeURIComponent(grant.prefix)}`,
+        file: kind === 'file' ? { bucket: grant.bucket, key: fileKey } : null,
+        ctaLabel: { file: 'Abrir arquivo', folder: 'Abrir pasta', bucket: 'Abrir bucket' }[kind],
         details: [
           ['Compartilhado por', user.name || user.username],
           ['Permissão', grant.permission === 'write' ? 'Pode editar e enviar' : 'Pode ver e baixar'],
@@ -4207,7 +4434,28 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const user = getSessionUser(req);
+    let user = getSessionUser(req);
+
+    // Chave de API de agente (Authorization: Bearer gdk_...): só as rotas de envio/listagem/download
+    if (!user && req.headers.authorization) {
+      const agent = getAgentUser(req);
+      if (agent?.invalid) {
+        registerLoginFailure(req, 'api-token');
+        sendJson(res, isLoginThrottled(req, 'api-token') ? 429 : 401, { error: 'Chave de API inválida ou revogada.' });
+        return;
+      }
+      if (agent) {
+        if (isLoginThrottled(req, 'api-token')) {
+          sendJson(res, 429, { error: 'Muitas tentativas com chave inválida. Aguarde 15 minutos.' });
+          return;
+        }
+        if (!isAgentRouteAllowed(req.method, pathname)) {
+          sendJson(res, 403, { error: 'Chaves de API só podem listar, enviar, criar pastas e baixar arquivos.' });
+          return;
+        }
+        user = agent.user;
+      }
+    }
 
     // Tela de login (pública). Quem já está logado vai direto para o Drive.
     if (req.method === 'GET' && (pathname === '/login' || pathname === '/login.html')) {
@@ -4254,6 +4502,15 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname === '/firebase-messaging-sw.js') {
       serveFirebaseServiceWorker(res);
+      return;
+    }
+
+    if (pathname.startsWith('/api/agent/')) {
+      if (!user) {
+        sendJson(res, 401, { error: 'Sessão expirada. Faça login novamente.' });
+        return;
+      }
+      await handleAgentRoutes(req, res, pathname, user, urlObj);
       return;
     }
 

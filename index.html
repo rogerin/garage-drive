@@ -176,6 +176,7 @@
             Gerenciar usuários
             <span id="pending-users-badge" class="nav-badge attention hidden">0</span>
           </button>
+          <button id="btn-open-agent" class="user-menu-item" role="menuitem" type="button">✦ Prompt para IA (envio e backup)</button>
           <button id="btn-open-my-shares" class="user-menu-item" role="menuitem" type="button">Pastas que compartilhei</button>
           <button id="btn-open-google" class="user-menu-item" role="menuitem" type="button">Google Drive e YouTube</button>
           <button id="btn-enable-push" class="user-menu-item hidden" role="menuitem" type="button">Ativar notificações</button>
@@ -966,6 +967,44 @@
       <div class="editor-body">
         <textarea id="editor-text" class="editor-text" spellcheck="false" aria-label="Conteúdo do arquivo"></textarea>
         <div id="editor-preview" class="editor-preview md-render" aria-label="Prévia"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PROMPT PARA IA: CHAVE DE API + SKILL DE ENVIO E BACKUP -->
+  <div id="modal-agent" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-agent-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">PROMPT PARA IA</span>
+          <h2 id="modal-agent-title">Skill de envio organizado e backup</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-agent" type="button" aria-label="Fechar">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint">Gere uma chave só sua e cole o prompt no Claude Code, Codex ou outro agente com terminal. Ele cria uma skill que envia arquivos já organizados (projeto, mês e tipo) e faz backups com conferência para a sua pasta aqui. A chave só <strong>lista, envia, cria pastas e baixa</strong> dentro da pasta escolhida: não apaga, não move e não compartilha nada.</p>
+        <form id="form-agent" class="form-grid-2">
+          <div class="form-field">
+            <label for="agent-name">Nome da chave</label>
+            <input id="agent-name" class="input-control" type="text" maxlength="60" value="Claude no meu computador" required />
+          </div>
+          <div class="form-field">
+            <label for="agent-prefix">Pasta que a IA pode usar</label>
+            <input id="agent-prefix" class="input-control" type="text" spellcheck="false" required />
+          </div>
+          <div class="form-field agent-submit">
+            <button id="btn-agent-create" class="btn-primary-navy" type="submit">Gerar chave e prompt</button>
+          </div>
+        </form>
+        <div id="agent-result" class="agent-result hidden">
+          <div class="agent-warning">Copie agora: por segurança, a chave dentro do prompt não aparece de novo. Se perder, gere outra e revogue esta.</div>
+          <textarea id="agent-prompt" class="input-control agent-prompt" readonly rows="14" aria-label="Prompt para a IA"></textarea>
+          <div class="modal-footer flush">
+            <button id="btn-agent-download" class="btn-secondary" type="button">Baixar .md</button>
+            <button id="btn-agent-copy" class="btn-primary-navy" type="button">Copiar prompt</button>
+          </div>
+        </div>
+        <div id="agent-tokens" class="share-current"></div>
       </div>
     </div>
   </div>

@@ -10,6 +10,9 @@
 import {
   addFileReviewCommentApi,
   changeOwnPassword,
+  createAgentToken,
+  fetchAgentTokens,
+  revokeAgentToken,
   createGoogleImport,
   fetchFullText,
   fetchObjectArrayBuffer,
@@ -326,7 +329,8 @@ async function copyText(text, label = 'Texto') {
     await navigator.clipboard.writeText(text);
     toast(`${label} copiado para a área de transferência.`, 'success');
   } catch {
-    toast(`Copie manualmente: ${text}`, 'info');
+    // textos longos (ex.: prompt para IA) não cabem no aviso: pede para copiar do campo
+    toast(text.length > 200 ? 'Não deu para copiar sozinho. Selecione o texto e use ⌘C / Ctrl+C.' : `Copie manualmente: ${text}`, 'info');
   }
 }
 
@@ -680,12 +684,15 @@ function getInitials(name) {
 function findGrantForLocation(bucket, prefix) {
   const shared = state.overview?.workspace?.sharedWithMe || [];
   return shared
-    .filter((g) => g.bucket === bucket && String(prefix || '').startsWith(g.prefix))
+    .filter((g) => grantKindOf(g) !== 'file' && g.bucket === bucket && String(prefix || '').startsWith(g.prefix))
     .sort((a, b) => b.prefix.length - a.prefix.length)[0] || null;
 }
 
 // Nome amigável de uma pasta recebida ("Espaço de Fulano" quando é o espaço pessoal inteiro)
 function grantLabel(g) {
+  const kind = grantKindOf(g);
+  if (kind === 'file') return g.prefix.split('/').pop();
+  if (kind === 'bucket') return `Bucket ${g.bucket}`;
   const home = getHome();
   const segs = g.prefix.split('/').filter(Boolean);
   if (home && g.bucket === home.bucket && segs.length === 1) return `Espaço de ${String(g.ownerName).split(' ')[0]}`;
@@ -738,10 +745,14 @@ function renderWorkspaceNav() {
   list.innerHTML = shared
     .map((g) => {
       const label = grantLabel(g);
-      const active = state.nav.mode === 'bucket' && state.nav.bucket === g.bucket && (state.nav.prefix || '').startsWith(g.prefix);
+      const isFile = grantKindOf(g) === 'file';
+      const openPrefix = isFile ? fileDir(g.prefix) : g.prefix;
+      const active = isFile
+        ? state.selectedFile?.bucket === g.bucket && state.selectedFile?.key === g.prefix
+        : state.nav.mode === 'bucket' && state.nav.bucket === g.bucket && (state.nav.prefix || '').startsWith(g.prefix);
       return `
-        <button class="nav-item${active ? ' active' : ''}" data-open-folder-bucket="${escapeHtml(g.bucket)}" data-open-folder-prefix="${escapeHtml(g.prefix)}" type="button" title="${escapeHtml(label)} • de ${escapeHtml(g.ownerName)} (${g.permission === 'write' ? 'pode editar' : 'somente leitura'})">
-          <span class="nav-icon" aria-hidden="true">${folderIconSvg(15)}</span>
+        <button class="nav-item${active ? ' active' : ''}" data-open-folder-bucket="${escapeHtml(g.bucket)}" data-open-folder-prefix="${escapeHtml(openPrefix)}"${isFile ? ` data-open-file-key="${escapeHtml(g.prefix)}"` : ''} type="button" title="${escapeHtml(label)} • de ${escapeHtml(g.ownerName)} (${g.permission === 'write' ? 'pode editar' : 'somente leitura'})">
+          <span class="nav-icon" aria-hidden="true">${isFile ? categoryIconSvg('document', 15) : folderIconSvg(15)}</span>
           <span class="nav-text">${escapeHtml(label)}</span>
           <span class="nav-owner">${escapeHtml(String(g.ownerName).split(' ')[0])}</span>
         </button>
@@ -779,6 +790,7 @@ function renderPersonalHome() {
         <div class="brand-dual-bar" aria-hidden="true"><span></span><span></span></div>
       </div>
       <div class="page-actions">
+        <button class="btn-secondary" data-open-agent-prompt type="button" title="Gera um prompt para sua IA criar uma skill de envio organizado e backup">✦ Prompt para IA</button>
         <button class="btn-secondary" id="btn-open-new-folder" type="button">+ Nova Pasta</button>
         <button class="btn-primary-navy" id="btn-hero-upload" type="button">+ Enviar Arquivos</button>
       </div>
@@ -1066,7 +1078,7 @@ function renderAll() {
     const actionsHtml = `
       ${
         shareablePeople
-          ? `<button class="btn-secondary" data-share-user-bucket="${escapeHtml(bucketName)}" data-share-user-prefix="${escapeHtml(prefix)}" data-share-user-name="${escapeHtml(folderLabel)}" type="button" title="Dar acesso a esta pasta para outras pessoas do Drive">Compartilhar com pessoas</button>`
+          ? `<button class="btn-secondary" data-share-user-bucket="${escapeHtml(bucketName)}" data-share-user-prefix="${escapeHtml(prefix)}" data-share-user-name="${escapeHtml(folderLabel)}" data-share-user-kind="${prefix ? 'folder' : 'bucket'}" type="button" title="Dar acesso ${prefix ? 'a esta pasta' : 'ao bucket inteiro'} para outras pessoas do Drive">${prefix ? 'Compartilhar com pessoas' : 'Compartilhar bucket'}</button>`
           : ''
       }
       <button class="btn-secondary" id="btn-briefing-current-folder" type="button" title="Gerar prompt de ajustes pendentes desta pasta">Briefing IA</button>
@@ -2400,6 +2412,8 @@ function bindEvents() {
         bucket: folderTarget.dataset.openFolderBucket,
         prefix: folderTarget.dataset.openFolderPrefix || '',
       });
+      // arquivo compartilhado: abre a pasta dele e já mostra a prévia
+      if (folderTarget.dataset.openFileKey) selectFile(folderTarget.dataset.openFolderBucket, folderTarget.dataset.openFileKey);
       return;
     }
 
@@ -2631,7 +2645,16 @@ function bindEvents() {
 // ---------------------------------------------------------------------------
 // 9. Conta, Usuários e Compartilhamento interno de pastas
 // ---------------------------------------------------------------------------
-const shareUserState = { bucket: null, prefix: '', name: '', people: [], selected: new Set() };
+const shareUserState = { bucket: null, prefix: '', name: '', kind: 'folder', people: [], selected: new Set() };
+const SHARE_KIND_TEXT = {
+  file: { title: 'Compartilhar arquivo com pessoas', label: 'Arquivo', noun: 'Arquivo', hint: 'As pessoas escolhidas veem só este arquivo em “Compartilhados comigo”.' },
+  folder: { title: 'Compartilhar pasta com pessoas', label: 'Pasta', noun: 'Pasta', hint: 'As pessoas escolhidas veem esta pasta (com subpastas) em “Compartilhados comigo”, cada uma no próprio ambiente.' },
+  bucket: { title: 'Compartilhar bucket inteiro', label: 'Bucket', noun: 'Bucket', hint: 'As pessoas escolhidas passam a ver o bucket inteiro, com todas as pastas e arquivos. Use com cuidado.' },
+};
+
+function grantKindOf(g) {
+  return g.kind || (g.prefix ? 'folder' : 'bucket');
+}
 
 function renderPeoplePicker() {
   const q = (document.getElementById('share-user-search').value || '').trim().toLowerCase();
@@ -2669,7 +2692,7 @@ async function renderCurrentGrantsInShareModal() {
   const box = document.getElementById('share-user-current');
   try {
     const { grants } = await fetchGrants();
-    const here = grants.filter((g) => g.bucket === shareUserState.bucket && g.prefix === shareUserState.prefix);
+    const here = grants.filter((g) => g.bucket === shareUserState.bucket && g.prefix === shareUserState.prefix && grantKindOf(g) === shareUserState.kind);
     box.innerHTML = here.length
       ? `<span class="field-label">Quem já tem acesso</span>${here.map(renderGrantRow).join('')}`
       : '';
@@ -2679,7 +2702,8 @@ async function renderCurrentGrantsInShareModal() {
 }
 
 function renderGrantRow(g, { showFolder = false, showOwner = false } = {}) {
-  const folderName = g.prefix.replace(/\/+$/, '').split('/').pop() || g.bucket;
+  const kind = grantKindOf(g);
+  const folderName = `${kind === 'file' ? '📄 ' : kind === 'bucket' ? '🗄 Bucket ' : ''}${g.prefix.replace(/\/+$/, '').split('/').pop() || g.bucket}`;
   const title = showFolder ? folderName : g.granteeName;
   const subParts = [];
   if (showFolder) subParts.push(`com ${g.granteeName} (@${g.grantee})`);
@@ -2698,13 +2722,17 @@ function renderGrantRow(g, { showFolder = false, showOwner = false } = {}) {
   `;
 }
 
-async function openShareUserModal(bucket, prefix, name) {
+// kind: 'file' (prefix = chave do arquivo), 'folder' ou 'bucket' (prefix vazio)
+async function openShareUserModal(bucket, prefix, name, kind = '') {
   shareUserState.bucket = bucket;
   shareUserState.prefix = prefix || '';
+  shareUserState.kind = kind || (prefix ? 'folder' : 'bucket');
   shareUserState.name = name;
   shareUserState.selected = new Set();
+  const text = SHARE_KIND_TEXT[shareUserState.kind];
+  document.getElementById('modal-share-user-title').textContent = text.title;
   document.getElementById('share-user-search').value = '';
-  document.getElementById('share-user-target').innerHTML = `Pasta <strong>${escapeHtml(name)}</strong>. As pessoas escolhidas veem esta pasta em “Compartilhados comigo”, cada uma no próprio ambiente.`;
+  document.getElementById('share-user-target').innerHTML = `${text.noun} <strong>${escapeHtml(name)}</strong>. ${text.hint}`;
   document.querySelector('input[name="share-user-permission"][value="read"]').checked = true;
   document.getElementById('share-user-list').innerHTML = `<div class="people-empty">Carregando pessoas…</div>`;
   document.getElementById('share-user-current').innerHTML = '';
@@ -2961,14 +2989,16 @@ function bindAccountEvents() {
     }
     const permission = document.querySelector('input[name="share-user-permission"]:checked')?.value || 'read';
     try {
+      const isFile = shareUserState.kind === 'file';
       const res = await createGrant({
         bucket: shareUserState.bucket,
-        prefix: shareUserState.prefix,
+        prefix: isFile ? '' : shareUserState.prefix,
+        key: isFile ? shareUserState.prefix : undefined,
         grantees: Array.from(shareUserState.selected),
         permission,
       });
       closeModal('modal-share-user');
-      toast(`Pasta “${shareUserState.name}” compartilhada com ${res.grants.length} pessoa(s).`, 'success');
+      toast(`${SHARE_KIND_TEXT[shareUserState.kind].label} “${shareUserState.name}” compartilhado com ${res.grants.length} pessoa(s).`, 'success');
       await loadOverview(false);
     } catch (err) {
       toast(err.message, 'error');
@@ -2986,7 +3016,7 @@ function bindAccountEvents() {
     if (shareUserBtn) {
       e.preventDefault();
       e.stopPropagation();
-      openShareUserModal(shareUserBtn.dataset.shareUserBucket, shareUserBtn.dataset.shareUserPrefix, shareUserBtn.dataset.shareUserName);
+      openShareUserModal(shareUserBtn.dataset.shareUserBucket, shareUserBtn.dataset.shareUserPrefix, shareUserBtn.dataset.shareUserName, shareUserBtn.dataset.shareUserKind || '');
       return;
     }
 
@@ -3436,6 +3466,7 @@ function decorateDrawerIntegrations(file) {
   if (!file) return;
 
   const buttons = [];
+  if (canShareWithPeople(file.bucket, file.key)) buttons.push(`<button class="btn-secondary" data-integration-btn data-share-user-bucket="${escapeHtml(file.bucket)}" data-share-user-prefix="${escapeHtml(file.key)}" data-share-user-name="${escapeHtml(file.name)}" data-share-user-kind="file" type="button">Compartilhar com pessoa</button>`);
   if (canEditFile(file)) buttons.push(`<button class="btn-primary-navy" data-integration-btn data-edit-file type="button">✎ Editar</button>`);
   if (isAdminUser()) buttons.push(`<button class="btn-secondary" data-integration-btn data-notify-file type="button">Notificar time</button>`);
   if (integrationOn('gemini')) buttons.push(`<button class="btn-secondary" data-integration-btn data-ai-summary type="button">✦ Resumo com IA</button>`);
@@ -3620,7 +3651,8 @@ function fileDir(key) {
 }
 
 function canEditFile(file) {
-  return EDITABLE_EXT.has(getExtension(file.key)) && file.size <= 5 * 1024 * 1024 && canWriteLocation(file.bucket, fileDir(file.key));
+  const fileGrant = (state.overview?.workspace?.sharedWithMe || []).some((g) => grantKindOf(g) === 'file' && g.bucket === file.bucket && g.prefix === file.key && g.permission === 'write');
+  return EDITABLE_EXT.has(getExtension(file.key)) && file.size <= 5 * 1024 * 1024 && (fileGrant || canWriteLocation(file.bucket, fileDir(file.key)));
 }
 
 // Prévia rica no painel lateral: Markdown renderizado, Word (.docx) e planilhas (xlsx/xls/ods/csv)
@@ -3976,6 +4008,96 @@ function bindTeamEvents() {
   document.getElementById('btn-editor-save').addEventListener('click', saveEditor);
 }
 
+// ---------------------------------------------------------------------------
+// Prompt para IA: chave de API pessoal + prompt que cria a skill de envio e backup
+// ---------------------------------------------------------------------------
+async function renderAgentTokens() {
+  const box = document.getElementById('agent-tokens');
+  try {
+    const { tokens } = await fetchAgentTokens();
+    box.innerHTML = tokens.length
+      ? `<span class="field-label">Suas chaves</span>${tokens
+          .map(
+            (t) => `
+          <div class="grant-row">
+            <div class="grant-row-main">
+              <div class="grant-row-title">${escapeHtml(t.name)} <span class="agent-hint">${escapeHtml(t.hint)}</span></div>
+              <div class="grant-row-sub">s3://${escapeHtml(t.bucket)}/${escapeHtml(t.prefix)} • criada ${formatRelativeDate(t.createdAt)} • ${t.lastUsedAt ? `último uso ${formatRelativeDate(t.lastUsedAt)}` : 'nunca usada'}</div>
+            </div>
+            <button class="btn-link-danger" data-revoke-agent="${escapeHtml(t.id)}" type="button">Revogar</button>
+          </div>`
+          )
+          .join('')}`
+      : '';
+  } catch (err) {
+    box.innerHTML = `<p class="modal-hint">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function openAgentModal() {
+  document.getElementById('user-menu').classList.add('hidden');
+  document.getElementById('agent-result').classList.add('hidden');
+  document.getElementById('agent-prompt').value = '';
+  const home = getHome();
+  const prefixInput = document.getElementById('agent-prefix');
+  if (!prefixInput.value && home) prefixInput.value = home.prefix;
+  openModal('modal-agent');
+  renderAgentTokens();
+}
+
+function bindAgentEvents() {
+  document.getElementById('btn-open-agent').addEventListener('click', openAgentModal);
+  document.addEventListener('click', (e) => {
+    if (e.target.closest('[data-open-agent-prompt]')) openAgentModal();
+  });
+
+  document.getElementById('form-agent').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById('btn-agent-create');
+    btn.disabled = true;
+    try {
+      const home = getHome();
+      const out = await createAgentToken({
+        name: document.getElementById('agent-name').value.trim(),
+        bucket: home?.bucket,
+        prefix: document.getElementById('agent-prefix').value.trim(),
+      });
+      document.getElementById('agent-prompt').value = out.prompt;
+      document.getElementById('agent-result').classList.remove('hidden');
+      document.getElementById('agent-prompt').scrollTop = 0;
+      document.getElementById('agent-prompt').select();
+      await copyText(out.prompt, 'Prompt para a IA');
+      renderAgentTokens();
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btn-agent-copy').addEventListener('click', () => copyText(document.getElementById('agent-prompt').value, 'Prompt para a IA'));
+  document.getElementById('btn-agent-download').addEventListener('click', () => {
+    const blob = new Blob([document.getElementById('agent-prompt').value], { type: 'text/markdown;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'prompt-skill-envio-e-backup.md';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+
+  document.getElementById('agent-tokens').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-revoke-agent]');
+    if (!btn) return;
+    try {
+      await revokeAgentToken(btn.dataset.revokeAgent);
+      toast('Chave revogada. A IA que usava essa chave perdeu o acesso.', 'success');
+      renderAgentTokens();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+}
+
 async function bootApp() {
   try {
     const { user, integrations } = await fetchMe();
@@ -3990,6 +4112,7 @@ async function bootApp() {
   bindGoogleEvents();
   bindIntegrationEvents();
   bindTeamEvents();
+  bindAgentEvents();
   refreshPendingBadge();
   await loadOverview(false);
   handleGoogleReturn();

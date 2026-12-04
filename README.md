@@ -10,6 +10,8 @@ Construído em **HTML, CSS e JavaScript puro** com uma ponte Node.js **zero-depe
 
 ## Principais recursos (v2.5)
 
+- **Prompt para IA (chave de API por pessoa):** cada pessoa gera uma chave presa à própria pasta e um prompt pronto para o Claude Code/Codex criar uma skill que envia arquivos organizados (projeto/mês/tipo) e faz backups conferidos. A chave só lista, envia, cria pastas e baixa — nunca apaga, move ou compartilha.
+- **Compartilhar com pessoas: arquivo, pasta ou bucket:** um arquivo só (exatamente aquele), uma pasta com subpastas ou, pelo admin, um bucket inteiro — com leitura ou edição.
 - **Painel do time, e-mail e avisos diretos:** o admin vê quanto espaço cada pessoa ocupa, os arquivos recentes e os status de revisão por membro, cadastra pessoas com convite por e-mail e envia avisos por e-mail (template com prévia do arquivo e link direto) e push.
 - **Prévias e edição no navegador:** Markdown renderizado, Word (`.docx`) e planilhas (`.xlsx`, `.xls`, `.ods`, `.csv`) no painel lateral; editor para `.md`, `.txt`, `.csv`, `.json` e código, com prévia ao vivo do Markdown e proteção contra edição simultânea.
 - **Google Picker, YouTube, Gemini e Firebase:** escolha arquivos pelo seletor oficial do Google, publique vídeos no YouTube direto do servidor, gere resumo e etiquetas com IA e receba notificações push.
@@ -257,6 +259,12 @@ Cada integração liga sozinha quando suas variáveis estão no `.env` (veja `.e
   - Também saem por e-mail o convite com usuário e senha ao cadastrar alguém e o aviso de "acesso aprovado".
   - A senha salva no painel fica cifrada em `settings.json`.
   - Cada pessoa pode desligar os avisos automáticos, mas avisos diretos do admin chegam sempre.
+- **Chaves de API para IA** (`/api/agent/*`, `Authorization: Bearer gdk_...`):
+  - Cada pessoa gera a chave no menu *✦ Prompt para IA*.
+  - O servidor guarda só o hash da chave (`api-tokens.json`), e cada pessoa pode ter até 10.
+  - A chave fica presa a uma pasta, mesmo que a dona seja admin.
+  - Só funciona nas rotas `whoami`, `files`, `upload`, `folder`, `multipart` e `object` (download). Qualquer outra rota responde 403.
+  - Chaves inválidas entram no mesmo limite de tentativas do login.
 - **Painel do time** (admin): espaço e arquivos por pessoa, status de revisão, pastas compartilhadas e recebidas, Google e push conectados, últimos arquivos e botão *Notificar* (e-mail e/ou push, com arquivo anexado como link e prévia).
 
 ---

@@ -4616,3 +4616,36 @@ body:not(.is-admin) .admin-only {
     grid-template-rows: 1fr 1fr;
   }
 }
+
+/* ---------- v2.5: Prompt para IA ---------- */
+.agent-submit {
+  grid-column: 1 / -1;
+  align-items: flex-end;
+}
+
+.agent-result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agent-warning {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--state-attention-bg);
+  color: var(--state-attention);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-prompt {
+  font: 12px/1.5 Menlo, Consolas, monospace;
+  resize: vertical;
+  min-height: 220px;
+}
+
+.agent-hint {
+  margin-left: 6px;
+  font: 500 11.5px Menlo, Consolas, monospace;
+  color: var(--brand-slate);
+}
