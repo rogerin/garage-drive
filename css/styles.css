@@ -3091,3 +3091,234 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ==========================================================================
+   Garage Drive v2.2 — Tour Guiado Interativo (Spotlight) & Guia Rápido In-App
+   ========================================================================== */
+
+.help-tour-btn {
+  gap: 6px;
+}
+
+.help-q-badge {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--brand-navy);
+  color: var(--brand-cyan);
+  font-size: 11.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tour-root {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+}
+
+.tour-blocker {
+  position: fixed;
+  inset: 0;
+  background: transparent;
+}
+
+.tour-spotlight {
+  position: fixed;
+  border-radius: 12px;
+  border: 2px solid var(--brand-cyan);
+  box-shadow: 0 0 0 9999px rgba(14, 0, 42, 0.72), 0 0 24px rgba(0, 222, 254, 0.45);
+  pointer-events: none;
+  transition: top 0.28s cubic-bezier(0.22, 1, 0.36, 1), left 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    width 0.28s cubic-bezier(0.22, 1, 0.36, 1), height 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tour-spotlight.centered {
+  border-width: 0;
+  box-shadow: 0 0 0 9999px rgba(14, 0, 42, 0.74);
+}
+
+.tour-popover {
+  position: fixed;
+  width: 420px;
+  max-width: calc(100vw - 28px);
+  background: var(--brand-white);
+  color: var(--brand-navy);
+  border-radius: 14px;
+  border: 1px solid var(--brand-border);
+  box-shadow: var(--shadow-lg);
+  padding: 20px 22px 16px;
+  z-index: 96;
+  transition: top 0.26s cubic-bezier(0.22, 1, 0.36, 1), left 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tour-popover-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.tour-kicker {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--state-info);
+}
+
+.tour-skip-btn {
+  border: none;
+  background: var(--brand-ice);
+  color: var(--brand-slate);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 99px;
+  cursor: pointer;
+}
+
+.tour-skip-btn:hover {
+  background: var(--brand-border);
+  color: var(--brand-navy);
+}
+
+.tour-title {
+  margin: 0 0 10px;
+  font-family: var(--font-display);
+  font-size: 17.5px;
+  font-weight: 600;
+  color: var(--brand-navy);
+}
+
+.tour-body {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--brand-navy);
+}
+
+.tour-body p {
+  margin: 0 0 8px;
+}
+
+.tour-bullets {
+  margin: 6px 0 8px;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tour-body code,
+.help-feature-card code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--brand-ice);
+  border: 1px solid var(--brand-border);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.tour-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 12px 0 14px;
+}
+
+.tour-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 99px;
+  border: none;
+  padding: 0;
+  background: var(--brand-border);
+  cursor: pointer;
+  transition: width 0.18s ease, background 0.18s ease;
+}
+
+.tour-dot.active {
+  width: 22px;
+  background: var(--brand-navy);
+}
+
+.tour-footer {
+  padding-top: 12px;
+  border-top: 1px solid var(--brand-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tour-nav-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Modal de Guia Rápido */
+.help-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.help-feature-card {
+  padding: 14px 15px;
+  border-radius: 10px;
+  background: var(--brand-ice);
+  border: 1px solid var(--brand-border);
+}
+
+.help-feature-card strong {
+  display: block;
+  font-size: 13.5px;
+  color: var(--brand-navy);
+  margin-bottom: 5px;
+}
+
+.help-feature-card p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--brand-slate);
+  line-height: 1.5;
+}
+
+/* Banner de Como Usar no Portal Público (/s/:code) */
+.share-howto-banner {
+  background: var(--brand-navy);
+  color: var(--brand-white);
+  border-radius: var(--radius-md);
+  padding: 14px 18px;
+  margin-bottom: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-left: 4px solid var(--brand-cyan);
+}
+
+.share-howto-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12.5px;
+}
+
+.share-howto-step strong {
+  color: var(--brand-cyan);
+}
+
+@media (max-width: 860px) {
+  .help-cards-grid {
+    grid-template-columns: 1fr;
+  }
+  .help-tour-btn span:not(.help-q-badge) {
+    display: none;
+  }
+}

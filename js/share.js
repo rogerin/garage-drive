@@ -19,6 +19,8 @@ import {
 
 const CHUNK_SIZE = 20 * 1024 * 1024;
 const REVIEWER_NAME_KEY = 'garage-drive:reviewer-name';
+const SHARE_HOWTO_SEEN_KEY = 'garage-drive:share-howto-seen-v1';
+let forceShowHowto = false;
 
 const mainEl = document.getElementById('share-main');
 const actionsEl = document.getElementById('share-topbar-actions');
@@ -358,6 +360,7 @@ function renderShareView(data, preserveTime = null) {
 
   actionsEl.innerHTML = `
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <button id="btn-share-howto" class="btn-secondary" type="button" style="background:var(--brand-surface-dark);color:#fff;border-color:rgba(255,255,255,0.2)">? Como usar</button>
       ${briefingBtnHtml}
       ${
         files.length > 1
@@ -451,7 +454,31 @@ function renderShareView(data, preserveTime = null) {
       `
       : '';
 
+  const showHowto = forceShowHowto || localStorage.getItem(SHARE_HOWTO_SEEN_KEY) !== '1';
+  const howtoHtml = showHowto
+    ? `
+      <div class="share-howto-banner" role="region" aria-label="Como usar esta página">
+        <div class="share-howto-steps">
+          <span class="share-howto-step"><strong>1. Assista ou Baixe:</strong> clique nos arquivos ou use as setas <code>← / →</code>.</span>
+          ${
+            share.allowReview
+              ? `<span class="share-howto-step"><strong>2. Comente no Segundo Exato:</strong> clique no campo de comentário para pausar e marcar o tempo do vídeo.</span>
+                 <span class="share-howto-step"><strong>3. Aprove em 1 Clique:</strong> marque <strong>✓ Aprovar</strong> ou <strong>🛠️ Pedir Ajuste</strong>.</span>`
+              : ''
+          }
+          ${
+            share.allowUpload
+              ? `<span class="share-howto-step"><strong>Envio liberado:</strong> arraste seus arquivos na caixa abaixo para enviar direto ao servidor.</span>`
+              : ''
+          }
+        </div>
+        <button id="btn-dismiss-share-howto" class="tour-skip-btn" type="button">Entendi ×</button>
+      </div>
+    `
+    : '';
+
   mainEl.innerHTML = `
+    ${howtoHtml}
     <div class="share-header-card">
       <div>
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
@@ -472,6 +499,18 @@ function renderShareView(data, preserveTime = null) {
 }
 
 function bindShareInteractions(code, selectedFile, preserveTime = null) {
+  document.getElementById('btn-share-howto')?.addEventListener('click', () => {
+    forceShowHowto = !forceShowHowto;
+    if (!forceShowHowto) localStorage.setItem(SHARE_HOWTO_SEEN_KEY, '1');
+    renderShareView(currentShareData, document.getElementById('share-media-el')?.currentTime ?? null);
+  });
+
+  document.getElementById('btn-dismiss-share-howto')?.addEventListener('click', () => {
+    forceShowHowto = false;
+    localStorage.setItem(SHARE_HOWTO_SEEN_KEY, '1');
+    renderShareView(currentShareData, document.getElementById('share-media-el')?.currentTime ?? null);
+  });
+
   document.getElementById('btn-share-copy-briefing')?.addEventListener('click', async () => {
     try {
       const res = await fetch(`/api/public/shares/${encodeURIComponent(code)}/briefing`);

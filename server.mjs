@@ -1934,6 +1934,7 @@ const STATIC_FILES = {
   '/js/format.js': { file: path.join(__dirname, 'js', 'format.js'), mime: 'application/javascript; charset=utf-8' },
   '/js/api.js': { file: path.join(__dirname, 'js', 'api.js'), mime: 'application/javascript; charset=utf-8' },
   '/js/ui.js': { file: path.join(__dirname, 'js', 'ui.js'), mime: 'application/javascript; charset=utf-8' },
+  '/js/tour.js': { file: path.join(__dirname, 'js', 'tour.js'), mime: 'application/javascript; charset=utf-8' },
   '/js/app.js': { file: path.join(__dirname, 'js', 'app.js'), mime: 'application/javascript; charset=utf-8' },
   '/js/share.js': { file: path.join(__dirname, 'js', 'share.js'), mime: 'application/javascript; charset=utf-8' },
 };
@@ -1951,7 +1952,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         service: 'garage-drive',
-        version: '2.1.0',
+        version: '2.2.0',
         appName: config.appName,
         configured: Boolean(config.accessKeyId && config.secretAccessKey),
       });

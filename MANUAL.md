@@ -87,3 +87,11 @@ Transforme cada link `/s/:code` e a gaveta lateral do Drive em uma sala completa
    - As aprovações feitas por clientes/parceiros na página pública `/s/:code` aparecem instantaneamente nos cards e listas do painel principal, com filtro dedicado na barra de ferramentas (**Revisão: Aprovados / Pedir Ajuste / Com comentários**).
 3. **Exportação de Briefing / Prompt para IA ou Editor:**
    - Clique em **`Briefing IA`** no topo de uma pasta/projeto, na barra de seleção em lote ou no topo de um link `/s/:code` para copiar um resumo em Markdown com todos os caminhos `s3://...` e ajustes ordenados por timestamp (`[MM:SS]`), pronto para colar em agentes de IA ou enviar para edição.
+
+
+---
+
+## 8. Tour Guiado de 1º Acesso & Ajuda In-App (v2.2)
+
+- **Onboarding automático:** no primeiro acesso ao painel, o **Tour Guiado com Spotlight** abre automaticamente apresentando o propósito da plataforma e iluminando cada recurso passo a passo (navegação por setas `←`/`→` ou `Esc` para pular).
+- **Botão `? Como usar`:** sempre visível no topo direito do painel (e também nas páginas públicas `/s/:code`) para refazer o tour guiado ou abrir o **Guia Rápido & Atalhos** sem sair da tela.

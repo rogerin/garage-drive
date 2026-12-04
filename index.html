@@ -166,6 +166,10 @@
         </div>
 
         <div class="topbar-right">
+          <button id="btn-start-tour" class="btn-secondary help-tour-btn" type="button" title="Iniciar Tour Guiado e ver como usar o Drive">
+            <span class="help-q-badge" aria-hidden="true">?</span>
+            <span>Como usar</span>
+          </button>
           <button id="btn-new-drop-link" class="btn-secondary" type="button" title="Criar link para terceiros enviarem arquivos para uma pasta sua">
             <span>Receber Arquivos</span>
           </button>
@@ -561,6 +565,51 @@
       <div class="modal-footer">
         <button class="btn-secondary" data-close-modal="modal-briefing" type="button">Fechar</button>
         <button id="btn-copy-briefing" class="btn-primary-cyan" type="button" style="width:auto">Copiar Briefing / Prompt</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: GUIA RÁPIDO VISUAL & ATALHOS -->
+  <div id="modal-help" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-help-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">CENTRAL DE AJUDA &amp; ONBOARDING</span>
+          <h2 id="modal-help-title">Como usar o seu Drive S3</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-help" type="button" aria-label="Fechar">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="help-cards-grid">
+          <div class="help-feature-card">
+            <strong>1. Enviar Arquivos, Pastas e Prints</strong>
+            <p>Arraste pastas inteiras do Finder direto para a tela (envio em 2º plano no canto inferior direito) ou aperte <code>⌘V</code> após tirar um print para subir e copiar o link curto na hora.</p>
+          </div>
+          <div class="help-feature-card">
+            <strong>2. Seleção em Lote &amp; Download .zip</strong>
+            <p>Marque vários itens com checkbox, <code>Shift+Clique</code> ou <code>⌘A</code> para baixar tudo em <code>.zip</code> via streaming, mover, copiar links ou excluir de uma vez.</p>
+          </div>
+          <div class="help-feature-card">
+            <strong>3. Links Curtos (/s/) &amp; Recebimento</strong>
+            <p>Clique em <strong>Compartilhar (/s/)</strong> para entregar vídeos/pastas sem pedir senha ao destinatário, ou em <strong>Receber Arquivos</strong> para terceiros enviarem arquivos pesados.</p>
+          </div>
+          <div class="help-feature-card">
+            <strong>4. Review estilo Frame.io &amp; Briefing IA</strong>
+            <p>Ao assistir um vídeo, clique em comentar para pausar e marcar o segundo exato (<code>00:14</code>), marque <strong>✓ Aprovado / Ajustar</strong> e clique em <strong>Briefing IA</strong> para copiar todos os ajustes.</p>
+          </div>
+          <div class="help-feature-card">
+            <strong>5. Inspetor de Backups (.zip / .tar.zst)</strong>
+            <p>Clique em qualquer backup compactado para pesquisar dentro dele e clicar em <strong>Extrair</strong> apenas no arquivo desejado, sem baixar gigabytes.</p>
+          </div>
+          <div class="help-feature-card">
+            <strong>6. Atalhos Essenciais</strong>
+            <p><code>⌘K</code> Spotlight rápido • <code>⌘V</code> Colar print/arquivo • <code>⌘A</code> Selecionar todos • <code>← / →</code> Próximo/anterior no preview • <code>Esc</code> Fechar/limpar.</p>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close-modal="modal-help" type="button">Fechar</button>
+        <button id="btn-restart-tour-from-help" class="btn-primary-cyan" type="button" style="width:auto">Iniciar Tour Guiado Passo a Passo →</button>
       </div>
     </div>
   </div>

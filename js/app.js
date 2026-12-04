@@ -46,6 +46,7 @@ import {
   renderSharesView,
   renderSidebar,
 } from './ui.js';
+import { maybeAutoStartTour, startGuidedTour } from './tour.js';
 
 const STORAGE_FAV_KEY = 'garage-drive:favorites';
 const STORAGE_VIEW_KEY = 'garage-drive:view-mode';
@@ -345,6 +346,9 @@ async function loadOverview(forceRefresh = false) {
     setConnectionState('success', 'Online • Garage S3');
     populateBucketSelects();
     renderAll();
+    if (!forceRefresh) {
+      maybeAutoStartTour({ onOpenQuickGuide: () => openModal('modal-help') });
+    }
   } catch (err) {
     setConnectionState('error', 'Sem conexão');
     el.workspace.innerHTML = `
@@ -1186,6 +1190,8 @@ function buildPaletteCandidates(query) {
   const list = [];
 
   const actions = [
+    { kind: 'action', title: 'Iniciar Tour Guiado (Como Usar)', sub: 'Passo a passo interativo na tela', run: () => startGuidedTour({ onOpenQuickGuide: () => openModal('modal-help') }) },
+    { kind: 'action', title: 'Abrir Guia Rápido & Atalhos', sub: 'Resumo visual das funções', run: () => openModal('modal-help') },
     { kind: 'action', title: 'Novo Upload de Arquivos ou Pasta', sub: 'Enviar em segundo plano', run: () => openUploadModal() },
     { kind: 'action', title: 'Criar Link de Recebimento (Drop Request)', sub: 'Receber arquivos pesados de terceiros', run: () => openShareModal({ kind: 'drop' }) },
     { kind: 'action', title: 'Gerenciar Links Compartilhados (/s/)', sub: 'Ver acessos e revogar links', run: () => openSharesTab() },
@@ -1336,6 +1342,13 @@ function bindEvents() {
   el.btnToggleSidebar.addEventListener('click', () => el.sidebar.classList.toggle('open'));
   el.btnOpenPalette.addEventListener('click', openCommandPalette);
   el.btnNewDropLink.addEventListener('click', () => openShareModal({ kind: 'drop' }));
+  document.getElementById('btn-start-tour')?.addEventListener('click', () => {
+    startGuidedTour({ onOpenQuickGuide: () => openModal('modal-help') });
+  });
+  document.getElementById('btn-restart-tour-from-help')?.addEventListener('click', () => {
+    closeModal('modal-help');
+    startGuidedTour({ onOpenQuickGuide: () => openModal('modal-help') });
+  });
 
   el.globalSearch.addEventListener('input', (e) => {
     state.search = e.target.value;
