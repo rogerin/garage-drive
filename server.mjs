@@ -389,7 +389,8 @@ function getSessionUser(req) {
 }
 
 function clientIp(req) {
-  return String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
+  // Atrás do Cloudflare Tunnel o IP real do visitante vem em CF-Connecting-IP
+  return String(req.headers['cf-connecting-ip'] || req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
     .split(',')[0]
     .trim();
 }
