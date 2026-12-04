@@ -71,3 +71,19 @@ Ao clicar em um arquivo compactado suportado:
 1. O servidor lê apenas o diretório central via `HTTP Range` (para `.zip`) ou percorre o stream local (para `.tar.zst` / `.tar.gz` / `.tar`), exibindo todos os arquivos internos e o tamanho descompactado.
 2. Use o campo de busca **"Filtrar arquivo dentro do backup…"** para localizar qualquer item.
 3. Clique em **`Extrair`** ao lado do item desejado para baixar **apenas aquele arquivo** em segundos, sem precisar transferir o backup completo.
+
+
+---
+
+## 7. Modo Review & Aprovação estilo *Frame.io* (v2.1)
+
+Transforme cada link `/s/:code` e a gaveta lateral do Drive em uma sala completa de revisão de vídeos e criativos:
+
+1. **Comentários presos no segundo exato (`00:14`):**
+   - Ao clicar no campo de comentário durante a reprodução de um vídeo ou áudio, o player pausa sozinho e captura o segundo atual (`⏱ 00:14`).
+   - Marcadores visuais aparecem na trilha logo abaixo do vídeo; clicar no marcador ou no botão `▶ 00:14` salta o player diretamente para aquele instante.
+   - Marque comentários concluídos com **`✓ Resolver`**.
+2. **Selo de decisão em 1 clique (`⏳ Em Revisão` • `🛠️ Pedir Ajuste` • `✓ Aprovar`):**
+   - As aprovações feitas por clientes/parceiros na página pública `/s/:code` aparecem instantaneamente nos cards e listas do painel principal, com filtro dedicado na barra de ferramentas (**Revisão: Aprovados / Pedir Ajuste / Com comentários**).
+3. **Exportação de Briefing / Prompt para IA ou Editor:**
+   - Clique em **`Briefing IA`** no topo de uma pasta/projeto, na barra de seleção em lote ou no topo de um link `/s/:code` para copiar um resumo em Markdown com todos os caminhos `s3://...` e ajustes ordenados por timestamp (`[MM:SS]`), pronto para colar em agentes de IA ou enviar para edição.

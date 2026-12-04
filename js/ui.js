@@ -5,11 +5,13 @@
 
 import {
   CATEGORY_LABELS,
+  REVIEW_STATUS_META,
   categoryIconSvg,
   escapeHtml,
   folderIconSvg,
   formatBytes,
   formatDate,
+  formatMediaTimestamp,
   formatNumber,
   formatRelativeDate,
   getExtension,
@@ -401,6 +403,8 @@ export function renderFileGrid(files, state) {
           }
 
           const folderPath = f.key.includes('/') ? f.key.slice(0, f.key.lastIndexOf('/')) : '/';
+          const rMeta = REVIEW_STATUS_META[f.reviewStatus || 'none'] || REVIEW_STATUS_META.none;
+          const openComms = f.openCommentsCount || 0;
           return `
             <article
               class="file-card${isPreviewed ? ' selected' : ''}${isChecked ? ' multi-selected' : ''}"
@@ -423,6 +427,8 @@ export function renderFileGrid(files, state) {
                 <button class="card-star-btn${isStarred ? ' starred' : ''}" data-toggle-star="${escapeHtml(id)}" type="button" title="${isStarred ? 'Remover dos favoritos' : 'Favoritar'}">
                   ${starIconSvg(isStarred, 14)}
                 </button>
+                ${rMeta.short ? `<span class="card-review-badge ${rMeta.badgeClass}">${escapeHtml(rMeta.short)}</span>` : ''}
+                ${openComms > 0 ? `<span class="card-comments-pill" title="${openComms} comentário(s) aberto(s)">💬 ${openComms}</span>` : ''}
                 <span class="card-bucket-badge">${escapeHtml(f.bucket)}</span>
               </div>
               <div class="file-card-body">
@@ -502,7 +508,15 @@ export function renderFileListTable(files, state) {
                           : `<span style="color:var(--brand-navy);flex-shrink:0">${categoryIconSvg(f.category, 18)}</span>`
                       }
                       <div class="cell-file-text">
-                        <div class="cell-file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
+                        <div style="display:flex;align-items:center;gap:6px">
+                          <span class="cell-file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+                          ${
+                            f.reviewStatus && f.reviewStatus !== 'none'
+                              ? `<span class="status-pill ${(REVIEW_STATUS_META[f.reviewStatus] || REVIEW_STATUS_META.none).pillClass}" style="padding:1px 7px;font-size:10.5px">${escapeHtml((REVIEW_STATUS_META[f.reviewStatus] || {}).short || '')}</span>`
+                              : ''
+                          }
+                          ${f.openCommentsCount > 0 ? `<span class="mini-chip" style="padding:1px 6px;font-size:10.5px">💬 ${f.openCommentsCount}</span>` : ''}
+                        </div>
                         <div class="cell-file-sub" title="${escapeHtml(f.key)}">${escapeHtml(folderPath)}</div>
                       </div>
                     </div>
@@ -642,6 +656,126 @@ export function renderArchiveInspector(container, file, archiveState) {
   `;
 }
 
+export function renderDrawerTimelinePins(comments, duration) {
+  if (!duration || duration <= 0) return '';
+  return (comments || [])
+    .filter((c) => c.timestampSec !== null && c.timestampSec !== undefined)
+    .map((c) => {
+      const pct = Math.max(0.5, Math.min(99.5, (Number(c.timestampSec) / duration) * 100));
+      const label = `${formatMediaTimestamp(c.timestampSec)} — ${c.author}: ${c.text}`;
+      return `<button
+        type="button"
+        class="timeline-pin${c.resolved ? ' resolved' : ''}"
+        style="left:${pct.toFixed(2)}%"
+        data-drawer-seek="${c.timestampSec}"
+        title="${escapeHtml(label)}"
+      ></button>`;
+    })
+    .join('');
+}
+
+export function renderPreviewReviewSection(container, file, reviewData, savedAuthor = '') {
+  if (!file) {
+    container.innerHTML = '';
+    return;
+  }
+  const rev = reviewData || { status: file.reviewStatus || 'none', comments: [] };
+  const comments = rev.comments || [];
+  const isTimeMedia = file.category === 'video' || file.category === 'audio';
+
+  container.innerHTML = `
+    <div class="drawer-review-box">
+      <div class="drawer-review-top">
+        <span class="meta-label">Aprovação &amp; Revisão</span>
+        ${
+          rev.status !== 'none'
+            ? `<button type="button" class="text-btn" style="font-size:11px" data-drawer-status="none">Limpar status</button>`
+            : ''
+        }
+      </div>
+
+      <div class="review-status-group compact" role="group" aria-label="Status de aprovação">
+        <button type="button" class="rev-decision-btn pending${rev.status === 'pending' ? ' active' : ''}" data-drawer-status="pending">⏳ Revisão</button>
+        <button type="button" class="rev-decision-btn changes${rev.status === 'changes' ? ' active' : ''}" data-drawer-status="changes">🛠️ Ajustar</button>
+        <button type="button" class="rev-decision-btn approved${rev.status === 'approved' ? ' active' : ''}" data-drawer-status="approved">✓ Aprovar</button>
+      </div>
+
+      <div class="drawer-comments-list">
+        ${
+          comments.length === 0
+            ? `<div class="review-empty-msg compact">${isTimeMedia ? 'Dê play e clique abaixo para anotar ajustes presos no segundo exato.' : 'Sem comentários registrados.'}</div>`
+            : comments
+                .map(
+                  (c) => `
+                  <div class="review-comment-card compact${c.resolved ? ' resolved' : ''}">
+                    <div class="review-comment-top">
+                      <div style="display:flex;align-items:center;gap:5px;min-width:0">
+                        ${
+                          c.timestampSec !== null
+                            ? `<button type="button" class="ts-jump-pill" data-drawer-seek="${c.timestampSec}">▶ ${formatMediaTimestamp(c.timestampSec)}</button>`
+                            : ''
+                        }
+                        <strong class="review-author">${escapeHtml(c.author)}</strong>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:4px">
+                        <button
+                          type="button"
+                          class="rev-resolve-btn${c.resolved ? ' done' : ''}"
+                          data-drawer-resolve="${escapeHtml(c.id)}"
+                          data-next-resolved="${c.resolved ? '0' : '1'}"
+                        >
+                          ${c.resolved ? 'Reabrir' : '✓'}
+                        </button>
+                        <button
+                          type="button"
+                          class="rev-del-btn"
+                          data-drawer-del-comment="${escapeHtml(c.id)}"
+                          title="Excluir comentário"
+                        >×</button>
+                      </div>
+                    </div>
+                    <p class="review-comment-text">${escapeHtml(c.text)}</p>
+                  </div>
+                `
+                )
+                .join('')
+        }
+      </div>
+
+      <form id="drawer-comment-form" class="review-composer compact">
+        <div class="review-composer-meta">
+          <input
+            id="drawer-reviewer-name"
+            type="text"
+            class="input-control review-name-input"
+            placeholder="Seu nome"
+            value="${escapeHtml(savedAuthor)}"
+            required
+          />
+          ${
+            isTimeMedia
+              ? `<label class="ts-pin-toggle" title="Gravar segundo atual do player">
+                  <input id="drawer-pin-ts-check" type="checkbox" checked />
+                  <span id="drawer-pin-ts-label">⏱ 00:00</span>
+                </label>`
+              : ''
+          }
+        </div>
+        <div class="review-composer-row">
+          <input
+            id="drawer-comment-input"
+            type="text"
+            class="input-control"
+            placeholder="${isTimeMedia ? 'Comentar neste ponto…' : 'Adicionar comentário…'}"
+            required
+          />
+          <button type="submit" class="btn-primary-navy" style="padding:0 12px;height:38px">Enviar</button>
+        </div>
+      </form>
+    </div>
+  `;
+}
+
 export function renderPreviewDrawer(file, elements, textContent = null, navInfo = null) {
   if (!file) {
     elements.previewDrawer.classList.add('hidden');
@@ -663,14 +797,16 @@ export function renderPreviewDrawer(file, elements, textContent = null, navInfo 
   const streamUrl = getObjectStreamUrl(file.bucket, file.key, false);
   const downloadUrl = getObjectStreamUrl(file.bucket, file.key, true);
   const ext = getExtension(file.key);
+  const isTimeMedia = file.category === 'video' || file.category === 'audio';
+  elements.previewTimelineWrap?.classList.toggle('hidden', !isTimeMedia);
 
   if (file.category === 'video') {
     const posterUrl = getVideoThumbUrl(file.bucket, file.key, file.etag);
-    elements.previewStage.innerHTML = `<video controls preload="metadata" poster="${escapeHtml(posterUrl)}" src="${escapeHtml(streamUrl)}"></video>`;
+    elements.previewStage.innerHTML = `<video id="drawer-media-el" controls preload="metadata" poster="${escapeHtml(posterUrl)}" src="${escapeHtml(streamUrl)}"></video>`;
   } else if (file.category === 'image') {
     elements.previewStage.innerHTML = `<img src="${escapeHtml(streamUrl)}" alt="${escapeHtml(file.name)}" />`;
   } else if (file.category === 'audio') {
-    elements.previewStage.innerHTML = `<audio controls preload="metadata" src="${escapeHtml(streamUrl)}"></audio>`;
+    elements.previewStage.innerHTML = `<audio id="drawer-media-el" controls preload="metadata" src="${escapeHtml(streamUrl)}"></audio>`;
   } else if (ext === 'pdf') {
     elements.previewStage.innerHTML = `<iframe src="${escapeHtml(streamUrl)}" title="${escapeHtml(file.name)}"></iframe>`;
   } else if (file.category === 'code' || ['csv', 'tsv', 'txt', 'md', 'json'].includes(ext)) {

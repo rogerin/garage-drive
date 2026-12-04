@@ -126,6 +126,7 @@ const config = {
   thumbCacheDir,
   dataDir,
   sharesFilePath: path.join(dataDir, 'shares.json'),
+  reviewsFilePath: path.join(dataDir, 'reviews.json'),
   authUser: getEnv('DRIVE_AUTH_USER', ''),
   authPass: getEnv('DRIVE_AUTH_PASS', ''),
 };
@@ -1055,6 +1056,243 @@ function isObjectAllowedByShare(share, bucket, key) {
 }
 
 // ---------------------------------------------------------------------------
+// 8B. Modo Review & Aprovação estilo Frame.io (Timestamps + Selos + Briefing IA)
+// ---------------------------------------------------------------------------
+const VALID_REVIEW_STATUSES = new Set(['none', 'pending', 'changes', 'approved']);
+
+function reviewObjectKey(bucket, key) {
+  return `${bucket}::${key}`;
+}
+
+function loadReviewsStore() {
+  try {
+    if (fs.existsSync(config.reviewsFilePath)) {
+      const parsed = JSON.parse(fs.readFileSync(config.reviewsFilePath, 'utf8'));
+      if (parsed && typeof parsed.reviews === 'object' && parsed.reviews !== null) {
+        return parsed.reviews;
+      }
+    }
+  } catch (err) {
+    console.warn('[Garage Drive] Erro ao ler reviews.json:', err.message);
+  }
+  return {};
+}
+
+const reviewsMemory = loadReviewsStore();
+
+function saveReviewsStore() {
+  try {
+    const tmp = `${config.reviewsFilePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ reviews: reviewsMemory }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, config.reviewsFilePath);
+  } catch (err) {
+    console.error('[Garage Drive] Falha ao persistir reviews.json:', err.message);
+  }
+}
+
+function getFileReview(bucket, key) {
+  const rk = reviewObjectKey(bucket, key);
+  const rec = reviewsMemory[rk];
+  if (!rec) {
+    return {
+      status: 'none',
+      updatedAt: null,
+      updatedBy: '',
+      commentsCount: 0,
+      openCommentsCount: 0,
+      comments: [],
+    };
+  }
+  const comments = Array.isArray(rec.comments) ? rec.comments : [];
+  return {
+    status: VALID_REVIEW_STATUSES.has(rec.status) ? rec.status : 'none',
+    updatedAt: rec.updatedAt || null,
+    updatedBy: rec.updatedBy || '',
+    commentsCount: comments.length,
+    openCommentsCount: comments.filter((c) => !c.resolved).length,
+    comments,
+  };
+}
+
+function setFileReviewStatus(bucket, key, status, author = '') {
+  const cleanStatus = VALID_REVIEW_STATUSES.has(status) ? status : 'pending';
+  const rk = reviewObjectKey(bucket, key);
+  const existing = reviewsMemory[rk] || { status: 'none', comments: [] };
+  existing.status = cleanStatus;
+  existing.updatedAt = new Date().toISOString();
+  existing.updatedBy = String(author || '').trim().slice(0, 60);
+  if (existing.status === 'none' && (!existing.comments || existing.comments.length === 0)) {
+    delete reviewsMemory[rk];
+  } else {
+    reviewsMemory[rk] = existing;
+  }
+  saveReviewsStore();
+  return getFileReview(bucket, key);
+}
+
+function addFileReviewComment(bucket, key, { author, text, timestampSec }) {
+  const cleanText = String(text || '').trim().slice(0, 1500);
+  if (!cleanText) throw new Error('Digite um comentário antes de enviar.');
+  const cleanAuthor = String(author || 'Revisor').trim().slice(0, 60) || 'Revisor';
+  const ts =
+    timestampSec !== null && timestampSec !== undefined && timestampSec !== '' && !Number.isNaN(Number(timestampSec)) && Number(timestampSec) >= 0
+      ? Math.round(Number(timestampSec) * 10) / 10
+      : null;
+
+  const rk = reviewObjectKey(bucket, key);
+  const existing = reviewsMemory[rk] || { status: 'pending', updatedAt: null, updatedBy: '', comments: [] };
+  if (!Array.isArray(existing.comments)) existing.comments = [];
+  if (existing.comments.length >= 250) {
+    throw new Error('Limite máximo de comentários atingido para este arquivo.');
+  }
+
+  const comment = {
+    id: `c_${generateShareCode(8)}`,
+    author: cleanAuthor,
+    text: cleanText,
+    timestampSec: ts,
+    resolved: false,
+    createdAt: new Date().toISOString(),
+  };
+  existing.comments.push(comment);
+  // Ordena comentários com timestamp pela posição no vídeo, mantendo gerais ao final por ordem cronológica
+  existing.comments.sort((a, b) => {
+    if (a.timestampSec !== null && b.timestampSec !== null) return a.timestampSec - b.timestampSec;
+    if (a.timestampSec !== null) return -1;
+    if (b.timestampSec !== null) return 1;
+    return (a.createdAt || '').localeCompare(b.createdAt || '');
+  });
+  if (existing.status === 'none') existing.status = 'pending';
+  existing.updatedAt = comment.createdAt;
+  existing.updatedBy = cleanAuthor;
+
+  reviewsMemory[rk] = existing;
+  saveReviewsStore();
+  return { comment, review: getFileReview(bucket, key) };
+}
+
+function toggleFileReviewCommentResolved(bucket, key, commentId, resolved) {
+  const rk = reviewObjectKey(bucket, key);
+  const existing = reviewsMemory[rk];
+  if (!existing || !Array.isArray(existing.comments)) throw new Error('Comentário não encontrado.');
+  const target = existing.comments.find((c) => c.id === commentId);
+  if (!target) throw new Error('Comentário não encontrado.');
+  target.resolved = Boolean(resolved);
+  existing.updatedAt = new Date().toISOString();
+  saveReviewsStore();
+  return getFileReview(bucket, key);
+}
+
+function deleteFileReviewComment(bucket, key, commentId) {
+  const rk = reviewObjectKey(bucket, key);
+  const existing = reviewsMemory[rk];
+  if (!existing || !Array.isArray(existing.comments)) return getFileReview(bucket, key);
+  existing.comments = existing.comments.filter((c) => c.id !== commentId);
+  if (existing.status === 'none' && existing.comments.length === 0) {
+    delete reviewsMemory[rk];
+  }
+  saveReviewsStore();
+  return getFileReview(bucket, key);
+}
+
+function migrateReviewKey(oldBucket, oldKey, newBucket, newKey) {
+  const oldRk = reviewObjectKey(oldBucket, oldKey);
+  const newRk = reviewObjectKey(newBucket, newKey);
+  if (oldRk === newRk || !reviewsMemory[oldRk]) return;
+  reviewsMemory[newRk] = reviewsMemory[oldRk];
+  delete reviewsMemory[oldRk];
+  saveReviewsStore();
+}
+
+function formatSecondsToMmSs(sec) {
+  if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return null;
+  const total = Math.max(0, Math.floor(Number(sec)));
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function buildReviewBriefingMarkdown(items, contextTitle = 'Entregas em Revisão') {
+  const statusLabels = {
+    changes: 'PEDIR AJUSTE',
+    pending: 'EM REVISÃO',
+    approved: 'APROVADO',
+    none: 'SEM STATUS',
+  };
+
+  const actionable = [];
+  const approvedList = [];
+  let totalOpenComments = 0;
+
+  for (const it of items) {
+    if (!it?.bucket || !it?.key) continue;
+    const rev = getFileReview(it.bucket, it.key);
+    const openComments = rev.comments.filter((c) => !c.resolved);
+    if (rev.status === 'approved' && openComments.length === 0) {
+      approvedList.push({ bucket: it.bucket, key: it.key });
+      continue;
+    }
+    if (rev.status === 'changes' || openComments.length > 0) {
+      totalOpenComments += openComments.length;
+      actionable.push({ bucket: it.bucket, key: it.key, rev, openComments });
+    }
+  }
+
+  const lines = [
+    `# Briefing de Revisão & Ajustes — ${contextTitle}`,
+    ``,
+    `- **Arquivos que precisam de ajuste:** ${actionable.length}`,
+    `- **Comentários pendentes:** ${totalOpenComments}`,
+    `- **Arquivos já aprovados:** ${approvedList.length}`,
+    ``,
+  ];
+
+  if (actionable.length === 0) {
+    lines.push(`Nenhum ajuste pendente encontrado nos arquivos selecionados.`);
+  } else {
+    lines.push(`## Itens para Ajustar`);
+    lines.push(``);
+    actionable.forEach((entry, idx) => {
+      const fileName = entry.key.split('/').pop() || entry.key;
+      lines.push(`### ${idx + 1}. ${fileName} [${statusLabels[entry.rev.status] || entry.rev.status}]`);
+      lines.push(`- **Caminho S3:** \`s3://${entry.bucket}/${entry.key}\``);
+      if (entry.rev.updatedBy) {
+        lines.push(`- **Última avaliação por:** ${entry.rev.updatedBy}`);
+      }
+      if (entry.openComments.length === 0) {
+        lines.push(`- **Ação:** Marcado como "Pedir Ajuste" (sem comentários detalhados).`);
+      } else {
+        lines.push(`- **Ajustes solicitados (em ordem de tempo):**`);
+        for (const c of entry.openComments) {
+          const tsTag = c.timestampSec !== null ? `[${formatSecondsToMmSs(c.timestampSec)}] ` : `[Geral] `;
+          lines.push(`  - ${tsTag}${c.text} *(por ${c.author})*`);
+        }
+      }
+      lines.push(``);
+    });
+  }
+
+  if (approvedList.length > 0) {
+    lines.push(`## Já Aprovados (não alterar)`);
+    for (const ap of approvedList) {
+      lines.push(`- ✅ \`s3://${ap.bucket}/${ap.key}\``);
+    }
+    lines.push(``);
+  }
+
+  return {
+    markdown: lines.join('\n'),
+    filesWithFeedback: actionable.length,
+    approvedCount: approvedList.length,
+    totalOpenComments,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // 9. Inspetor de Arquivos Compactados (.zip via HTTP Range & .tar.zst/.tar.gz via Stream)
 // ---------------------------------------------------------------------------
 function detectArchiveFormat(key) {
@@ -1429,13 +1667,36 @@ async function extractTarSingleEntry(res, bucket, key, format, entryPath) {
 // ---------------------------------------------------------------------------
 // 10. Overview Builder
 // ---------------------------------------------------------------------------
+function decorateOverviewWithReviews(baseData) {
+  let approved = 0;
+  let changes = 0;
+  let openComments = 0;
+
+  const objects = baseData.objects.map((o) => {
+    const rev = getFileReview(o.bucket, o.key);
+    if (rev.status === 'approved') approved += 1;
+    if (rev.status === 'changes') changes += 1;
+    openComments += rev.openCommentsCount;
+    return {
+      ...o,
+      reviewStatus: rev.status,
+      commentsCount: rev.commentsCount,
+      openCommentsCount: rev.openCommentsCount,
+    };
+  });
+
+  return {
+    ...baseData,
+    objects,
+    sharesCount: sharesMemory.filter((s) => !isShareExpired(s)).length,
+    reviewTotals: { approved, changes, openComments },
+  };
+}
+
 async function buildOverview(forceRefresh = false) {
   const now = Date.now();
   if (!forceRefresh && overviewCache.data && now - overviewCache.ts < OVERVIEW_CACHE_TTL_MS) {
-    return {
-      ...overviewCache.data,
-      sharesCount: sharesMemory.filter((s) => !isShareExpired(s)).length,
-    };
+    return decorateOverviewWithReviews(overviewCache.data);
   }
 
   const buckets = await listBuckets();
@@ -1567,7 +1828,7 @@ async function buildOverview(forceRefresh = false) {
   };
 
   overviewCache = { ts: now, data };
-  return data;
+  return decorateOverviewWithReviews(data);
 }
 
 async function readStreamBuffer(req) {
@@ -1690,7 +1951,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         service: 'garage-drive',
-        version: '2.0.0',
+        version: '2.1.0',
         appName: config.appName,
         configured: Boolean(config.accessKeyId && config.secretAccessKey),
       });
@@ -1782,6 +2043,7 @@ const server = http.createServer(async (req, res) => {
             title: share.title,
             note: share.note || '',
             allowUpload: Boolean(share.kind === 'drop' || share.allowUpload),
+            allowReview: share.allowReview !== false,
             createdAt: share.createdAt,
             expiresAt: share.expiresAt,
           },
@@ -1794,9 +2056,55 @@ const server = http.createServer(async (req, res) => {
             lastModified: f.lastModified,
             etag: f.etag,
             category: f.category,
+            review: getFileReview(f.bucket, f.key),
           })),
         });
         return;
+      }
+
+      // GET /api/public/shares/:code/briefing
+      if (req.method === 'GET' && subAction === 'briefing') {
+        const files = await resolveShareObjects(share);
+        const brief = buildReviewBriefingMarkdown(
+          files.map((f) => ({ bucket: f.bucket, key: f.key })),
+          share.title || share.code
+        );
+        sendJson(res, 200, { ok: true, ...brief });
+        return;
+      }
+
+      // Rotas públicas de Review & Aprovação (/api/public/shares/:code/review/(status|comment))
+      if (subAction === 'review') {
+        if (share.allowReview === false) {
+          sendJson(res, 403, { error: 'Comentários e aprovação estão desativados neste link.' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const bucket = String(body.bucket || share.bucket || '');
+        const key = String(body.key || share.key || '');
+        if (!isObjectAllowedByShare(share, bucket, key)) {
+          sendJson(res, 403, { error: 'Acesso negado a este objeto.' });
+          return;
+        }
+        if (req.method === 'POST' && subStep === 'status') {
+          const review = setFileReviewStatus(bucket, key, String(body.status || 'pending'), body.author || '');
+          sendJson(res, 200, { ok: true, review });
+          return;
+        }
+        if (req.method === 'POST' && subStep === 'comment') {
+          const out = addFileReviewComment(bucket, key, {
+            author: body.author,
+            text: body.text,
+            timestampSec: body.timestampSec,
+          });
+          sendJson(res, 201, { ok: true, ...out });
+          return;
+        }
+        if (req.method === 'PATCH' && subStep === 'comment') {
+          const review = toggleFileReviewCommentResolved(bucket, key, String(body.commentId || ''), Boolean(body.resolved));
+          sendJson(res, 200, { ok: true, review });
+          return;
+        }
       }
 
       // GET /api/public/shares/:code/object?bucket=&key=&download=
@@ -2014,6 +2322,7 @@ const server = http.createServer(async (req, res) => {
           ? body.items.filter((i) => i?.bucket && i?.key).map((i) => ({ bucket: String(i.bucket), key: String(i.key) }))
           : null,
         allowUpload: Boolean(kind === 'drop' || body.allowUpload),
+        allowReview: body.allowReview !== false,
         createdAt: new Date().toISOString(),
         expiresAt: computeShareExpiresAt(body.expiresIn ?? '7d'),
         views: 0,
@@ -2164,6 +2473,7 @@ const server = http.createServer(async (req, res) => {
           if (copyRes.status >= 400) throw parseS3Error(copyRes);
           const delRes = await s3Request({ method: 'DELETE', bucket: it.bucket, key: it.key });
           if (delRes.status >= 400) throw parseS3Error(delRes);
+          migrateReviewKey(it.bucket, it.key, targetBucket, destKey);
           moved += 1;
         } catch (err) {
           errors.push(`${it.bucket}/${it.key}: ${err.message}`);
@@ -2207,6 +2517,77 @@ const server = http.createServer(async (req, res) => {
       overviewCache.ts = 0;
       sendJson(res, 201, { ok: true, name });
       return;
+    }
+
+    // POST /api/reviews/briefing (gera Markdown pronto para colar em agente de IA ou mandar ao editor)
+    if (req.method === 'POST' && pathname === '/api/reviews/briefing') {
+      const body = await readJsonBody(req);
+      let items = Array.isArray(body.items) ? body.items : [];
+      if (items.length === 0 && body.bucket) {
+        const objs = await listObjectsInBucket(String(body.bucket), String(body.prefix || ''));
+        items = objs.filter((o) => !o.isFolderMarker).map((o) => ({ bucket: o.bucket, key: o.key }));
+      }
+      const brief = buildReviewBriefingMarkdown(items, String(body.title || 'Revisão do Drive'));
+      sendJson(res, 200, { ok: true, ...brief });
+      return;
+    }
+
+    // Review routes autenticadas por bucket: /api/buckets/:bucket/review(?:/status|/comment)
+    const revMatch = pathname.match(/^\/api\/buckets\/([^/]+)\/review(?:\/(status|comment))?$/);
+    if (revMatch) {
+      const bucket = decodeURIComponent(revMatch[1]);
+      const step = revMatch[2] || '';
+      if (!isValidBucketName(bucket)) {
+        sendJson(res, 400, { error: 'Bucket inválido.' });
+        return;
+      }
+
+      if (req.method === 'GET' && !step) {
+        const key = urlObj.searchParams.get('key') || '';
+        if (!key) {
+          sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, review: getFileReview(bucket, key) });
+        return;
+      }
+
+      if (req.method === 'DELETE' && step === 'comment') {
+        const key = urlObj.searchParams.get('key') || '';
+        const commentId = urlObj.searchParams.get('commentId') || '';
+        const review = deleteFileReviewComment(bucket, key, commentId);
+        sendJson(res, 200, { ok: true, review });
+        return;
+      }
+
+      const body = await readJsonBody(req);
+      const key = String(body.key || '');
+      if (!key) {
+        sendJson(res, 400, { error: 'Parâmetro key obrigatório.' });
+        return;
+      }
+
+      if (req.method === 'POST' && step === 'status') {
+        const review = setFileReviewStatus(bucket, key, String(body.status || 'none'), body.author || '');
+        sendJson(res, 200, { ok: true, review });
+        return;
+      }
+
+      if (req.method === 'POST' && step === 'comment') {
+        const out = addFileReviewComment(bucket, key, {
+          author: body.author || 'Time',
+          text: body.text,
+          timestampSec: body.timestampSec,
+        });
+        sendJson(res, 201, { ok: true, ...out });
+        return;
+      }
+
+      if (req.method === 'PATCH' && step === 'comment') {
+        const review = toggleFileReviewCommentResolved(bucket, key, String(body.commentId || ''), Boolean(body.resolved));
+        sendJson(res, 200, { ok: true, review });
+        return;
+      }
     }
 
     // Archive Inspector routes: /api/buckets/:bucket/archive/(list|extract)
@@ -2500,6 +2881,7 @@ const server = http.createServer(async (req, res) => {
 
         const delRes = await s3Request({ method: 'DELETE', bucket, key: sourceKey });
         if (delRes.status >= 400) throw parseS3Error(delRes);
+        migrateReviewKey(bucket, sourceKey, targetBucket, targetKey);
 
         overviewCache.ts = 0;
         sendJson(res, 200, { ok: true, targetBucket, targetKey });

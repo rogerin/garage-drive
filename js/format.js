@@ -1,5 +1,5 @@
 /**
- * Formatação pt-BR (vírgula decimal, tabular-nums, ícones SVG sem dependências)
+ * Formatação pt-BR (vírgula decimal, tabular-nums, timestamps de mídia, selos de review e ícones SVG)
  */
 
 export function formatBytes(bytes) {
@@ -43,6 +43,25 @@ export function formatRelativeDate(iso) {
   if (diffSec < 7 * 86400) return `há ${Math.floor(diffSec / 86400)} d`;
   return d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
 }
+
+export function formatMediaTimestamp(sec) {
+  if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return '';
+  const total = Math.max(0, Math.floor(Number(sec)));
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export const REVIEW_STATUS_META = {
+  approved: { label: 'Aprovado', short: '✓ Aprovado', pillClass: 'status-success', badgeClass: 'rev-badge-approved' },
+  changes: { label: 'Pedir Ajuste', short: 'Ajustar', pillClass: 'status-error', badgeClass: 'rev-badge-changes' },
+  pending: { label: 'Em Revisão', short: 'Em Revisão', pillClass: 'status-attention', badgeClass: 'rev-badge-pending' },
+  none: { label: 'Sem avaliação', short: '', pillClass: 'status-info', badgeClass: '' },
+};
 
 export function escapeHtml(str) {
   return String(str ?? '')

@@ -121,6 +121,50 @@ export function getArchiveExtractUrl(bucket, key, entry) {
   return `/api/buckets/${encodeURIComponent(bucket)}/archive/extract?${qs}`;
 }
 
+export function fetchFileReview(bucket, key) {
+  const qs = new URLSearchParams({ key });
+  return requestJson(`/api/buckets/${encodeURIComponent(bucket)}/review?${qs}`);
+}
+
+export function setFileReviewStatusApi(bucket, key, status, author = 'Time') {
+  return requestJson(`/api/buckets/${encodeURIComponent(bucket)}/review/status`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key, status, author }),
+  });
+}
+
+export function addFileReviewCommentApi(bucket, key, { author, text, timestampSec }) {
+  return requestJson(`/api/buckets/${encodeURIComponent(bucket)}/review/comment`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key, author, text, timestampSec }),
+  });
+}
+
+export function toggleFileReviewCommentApi(bucket, key, commentId, resolved) {
+  return requestJson(`/api/buckets/${encodeURIComponent(bucket)}/review/comment`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key, commentId, resolved }),
+  });
+}
+
+export function deleteFileReviewCommentApi(bucket, key, commentId) {
+  const qs = new URLSearchParams({ key, commentId });
+  return requestJson(`/api/buckets/${encodeURIComponent(bucket)}/review/comment?${qs}`, {
+    method: 'DELETE',
+  });
+}
+
+export function generateReviewBriefing(payload) {
+  return requestJson('/api/reviews/briefing', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
 export function presignObject(bucket, key, expires = 86400, download = false) {
   const qs = new URLSearchParams({
     key,

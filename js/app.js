@@ -8,39 +8,48 @@
  */
 
 import {
+  addFileReviewCommentApi,
   bulkDeleteObjects,
   bulkMoveObjects,
   bulkPresignObjects,
   createBucket,
   createFolder,
   createShare,
+  deleteFileReviewCommentApi,
   deleteObject,
   fetchArchiveListing,
+  fetchFileReview,
   fetchOverview,
   fetchShares,
   fetchTextPreview,
+  generateReviewBriefing,
   getFolderZipUrl,
   moveObject,
   presignObject,
   revokeShare,
+  setFileReviewStatusApi,
+  toggleFileReviewCommentApi,
   triggerStreamingZipDownload,
   uploadFileWithProgress,
 } from './api.js';
-import { CATEGORY_LABELS, categoryIconSvg, escapeHtml, folderIconSvg, formatBytes, formatNumber, getExtension } from './format.js';
+import { CATEGORY_LABELS, categoryIconSvg, escapeHtml, folderIconSvg, formatBytes, formatMediaTimestamp, formatNumber, getExtension } from './format.js';
 import {
   makeFileId,
   renderArchiveInspector,
+  renderDrawerTimelinePins,
   renderExplorerHeader,
   renderFilesCollection,
   renderFoldersSection,
   renderOverview,
   renderPreviewDrawer,
+  renderPreviewReviewSection,
   renderSharesView,
   renderSidebar,
 } from './ui.js';
 
 const STORAGE_FAV_KEY = 'garage-drive:favorites';
 const STORAGE_VIEW_KEY = 'garage-drive:view-mode';
+const REVIEWER_NAME_KEY = 'garage-drive:reviewer-name';
 const UPLOAD_CONCURRENCY = 2;
 
 function loadFavorites() {
@@ -71,10 +80,14 @@ const state = {
   },
   search: '',
   typeFilter: 'all',
+  reviewFilter: 'all',
   sort: 'date-desc',
   viewMode: localStorage.getItem(STORAGE_VIEW_KEY) || 'grid',
   favorites: loadFavorites(),
   selectedFile: null,
+  drawerReview: null,
+  drawerMediaDuration: 0,
+  drawerCapturedSec: 0,
   currentVisibleFiles: [],
   selectedKeys: new Set(),
   lastCheckedIdx: null,
@@ -123,6 +136,7 @@ const el = {
   btnRefresh: document.getElementById('btn-refresh'),
   btnToggleSidebar: document.getElementById('btn-toggle-sidebar'),
   typeFilters: document.getElementById('type-filters'),
+  reviewFilterSelect: document.getElementById('review-filter-select'),
   sortSelect: document.getElementById('sort-select'),
   btnViewGrid: document.getElementById('btn-view-grid'),
   btnViewList: document.getElementById('btn-view-list'),
@@ -132,6 +146,10 @@ const el = {
   previewCounter: document.getElementById('preview-counter'),
   previewFilename: document.getElementById('preview-filename'),
   previewStage: document.getElementById('preview-stage'),
+  previewTimelineWrap: document.getElementById('preview-timeline-wrap'),
+  drawerTimelineProgress: document.getElementById('drawer-timeline-progress'),
+  drawerTimelinePins: document.getElementById('drawer-timeline-pins'),
+  previewReviewSection: document.getElementById('preview-review-section'),
   previewActions: document.getElementById('preview-actions'),
   previewInspector: document.getElementById('preview-inspector'),
   previewMeta: document.getElementById('preview-meta'),
@@ -144,6 +162,7 @@ const el = {
   btnBulkSelectAll: document.getElementById('btn-bulk-select-all'),
   btnBulkZip: document.getElementById('btn-bulk-zip'),
   btnBulkShare: document.getElementById('btn-bulk-share'),
+  btnBulkBriefing: document.getElementById('btn-bulk-briefing'),
   btnBulkLinks: document.getElementById('btn-bulk-links'),
   btnBulkMove: document.getElementById('btn-bulk-move'),
   btnBulkDelete: document.getElementById('btn-bulk-delete'),
@@ -174,6 +193,8 @@ const el = {
   shareTitleInput: document.getElementById('share-title-input'),
   shareExpiresSelect: document.getElementById('share-expires-select'),
   shareNoteInput: document.getElementById('share-note-input'),
+  shareAllowReviewRow: document.getElementById('share-allow-review-row'),
+  shareAllowReview: document.getElementById('share-allow-review'),
   shareAllowUploadRow: document.getElementById('share-allow-upload-row'),
   shareAllowUpload: document.getElementById('share-allow-upload'),
   shareResultBox: document.getElementById('share-result-box'),
@@ -181,6 +202,10 @@ const el = {
   btnCopyCreatedShare: document.getElementById('btn-copy-created-share'),
   btnOpenCreatedShare: document.getElementById('btn-open-created-share'),
   btnSubmitShare: document.getElementById('btn-submit-share'),
+  modalBriefing: document.getElementById('modal-briefing'),
+  briefingSummaryHint: document.getElementById('briefing-summary-hint'),
+  briefingMarkdownOutput: document.getElementById('briefing-markdown-output'),
+  btnCopyBriefing: document.getElementById('btn-copy-briefing'),
   modalBulkMove: document.getElementById('modal-bulk-move'),
   formBulkMove: document.getElementById('form-bulk-move'),
   bulkMoveHint: document.getElementById('bulk-move-hint'),
@@ -245,6 +270,7 @@ function buildHashFromState() {
     p.set('view', nav.mode);
   }
   if (state.typeFilter !== 'all') p.set('type', state.typeFilter);
+  if (state.reviewFilter !== 'all') p.set('review', state.reviewFilter);
   if (state.search.trim()) p.set('q', state.search.trim());
   const str = p.toString();
   return str ? `#${str}` : '';
@@ -292,8 +318,10 @@ function applyStateFromHash() {
     }
 
     state.typeFilter = p.get('type') || 'all';
+    state.reviewFilter = p.get('review') || 'all';
     state.search = p.get('q') || '';
     el.globalSearch.value = state.search;
+    if (el.reviewFilterSelect) el.reviewFilterSelect.value = state.reviewFilter;
     el.btnClearSearch.classList.toggle('hidden', state.search.length === 0);
     el.typeFilters.querySelectorAll('.filter-pill').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.type === state.typeFilter);
@@ -377,6 +405,13 @@ function applyFiltersAndSort(files) {
 
   if (state.typeFilter !== 'all') {
     list = list.filter((f) => f.category === state.typeFilter);
+  }
+  if (state.reviewFilter !== 'all') {
+    if (state.reviewFilter === 'comments') {
+      list = list.filter((f) => (f.openCommentsCount || 0) > 0);
+    } else {
+      list = list.filter((f) => (f.reviewStatus || 'none') === state.reviewFilter);
+    }
   }
   if (q) {
     list = list.filter(
@@ -516,7 +551,7 @@ function renderAll() {
   el.btnViewList.classList.toggle('active', state.viewMode === 'list');
 
   const q = state.search.trim();
-  const hasGlobalFilter = q.length > 0 || state.typeFilter !== 'all';
+  const hasGlobalFilter = q.length > 0 || state.typeFilter !== 'all' || state.reviewFilter !== 'all';
 
   if (state.nav.mode === 'shares') {
     state.currentVisibleFiles = [];
@@ -621,6 +656,7 @@ function renderAll() {
         subtitle: `${project.description} • ${formatNumber(filtered.length)} arquivos (${formatBytes(filtered.reduce((a, b) => a + b.size, 0))})`,
         breadcrumbsHtml: `<button class="crumb-btn" data-nav="overview" type="button">Meu Drive</button><span class="crumb-sep">›</span><span class="crumb-btn">Projetos</span><span class="crumb-sep">›</span><span class="crumb-btn current">${escapeHtml(project.name)}</span>`,
         actionsHtml: `
+          <button class="btn-secondary" id="btn-briefing-current-project" type="button" title="Gerar prompt de ajustes pendentes para IA ou editor">Briefing IA</button>
           <button class="btn-secondary" id="btn-zip-current-project" type="button">Baixar .zip</button>
           <button class="btn-secondary" id="btn-share-current-project" type="button">Compartilhar (/s/)</button>
           <button class="btn-primary-navy" id="btn-hero-upload" type="button">+ Enviar aqui</button>
@@ -659,6 +695,7 @@ function renderAll() {
     const s3PrefixUri = `s3://${bucketName}/${prefix}`;
     const folderLabel = prefix ? prefix.split('/').filter(Boolean).pop() : bucketName;
     const actionsHtml = `
+      <button class="btn-secondary" id="btn-briefing-current-folder" type="button" title="Gerar prompt de ajustes pendentes desta pasta">Briefing IA</button>
       <a class="btn-secondary" href="${escapeHtml(getFolderZipUrl(bucketName, prefix))}" style="text-decoration:none">Baixar .zip</a>
       <button
         class="btn-secondary"
@@ -723,10 +760,125 @@ function getPreviewNavInfo(file) {
   return { index: idx, total: state.currentVisibleFiles.length };
 }
 
+function syncFileReviewSummaryLocal(bucket, key, review) {
+  if (!state.overview) return;
+  const target = state.overview.objects.find((o) => o.bucket === bucket && o.key === key);
+  if (target) {
+    target.reviewStatus = review.status;
+    target.commentsCount = review.commentsCount;
+    target.openCommentsCount = review.openCommentsCount;
+  }
+}
+
+function bindDrawerMediaTimeline(preserveSec = null) {
+  const mediaEl = document.getElementById('drawer-media-el');
+  const pinLabel = document.getElementById('drawer-pin-ts-label');
+  const commentInput = document.getElementById('drawer-comment-input');
+
+  const updateTs = (sec) => {
+    state.drawerCapturedSec = Math.max(0, Number(sec) || 0);
+    if (pinLabel) pinLabel.textContent = `⏱ ${formatMediaTimestamp(state.drawerCapturedSec)}`;
+    if (el.drawerTimelineProgress && state.drawerMediaDuration > 0) {
+      el.drawerTimelineProgress.style.width = `${Math.min(100, (state.drawerCapturedSec / state.drawerMediaDuration) * 100).toFixed(2)}%`;
+    }
+  };
+
+  if (mediaEl) {
+    const refreshPins = () => {
+      state.drawerMediaDuration = mediaEl.duration || 0;
+      if (preserveSec !== null && preserveSec > 0) {
+        mediaEl.currentTime = Math.min(preserveSec, state.drawerMediaDuration || preserveSec);
+      }
+      if (el.drawerTimelinePins) {
+        el.drawerTimelinePins.innerHTML = renderDrawerTimelinePins(state.drawerReview?.comments || [], state.drawerMediaDuration);
+      }
+      updateTs(mediaEl.currentTime || 0);
+    };
+    if (mediaEl.readyState >= 1) refreshPins();
+    else mediaEl.addEventListener('loadedmetadata', refreshPins, { once: true });
+
+    mediaEl.addEventListener('timeupdate', () => updateTs(mediaEl.currentTime || 0));
+    mediaEl.addEventListener('seeked', () => updateTs(mediaEl.currentTime || 0));
+  }
+
+  if (commentInput && mediaEl) {
+    commentInput.addEventListener('focus', () => {
+      if (!mediaEl.paused) mediaEl.pause();
+      updateTs(mediaEl.currentTime || 0);
+    });
+  }
+}
+
+function refreshDrawerReviewUi(preserveSec = null) {
+  if (!state.selectedFile) return;
+  const savedName = localStorage.getItem(REVIEWER_NAME_KEY) || '';
+  renderPreviewReviewSection(el.previewReviewSection, state.selectedFile, state.drawerReview, savedName);
+  if (el.drawerTimelinePins && state.drawerMediaDuration > 0) {
+    el.drawerTimelinePins.innerHTML = renderDrawerTimelinePins(state.drawerReview?.comments || [], state.drawerMediaDuration);
+  }
+  const commentInput = document.getElementById('drawer-comment-input');
+  const mediaEl = document.getElementById('drawer-media-el');
+  if (commentInput && mediaEl) {
+    commentInput.addEventListener('focus', () => {
+      if (!mediaEl.paused) mediaEl.pause();
+      state.drawerCapturedSec = Math.max(0, mediaEl.currentTime || 0);
+      const pinLabel = document.getElementById('drawer-pin-ts-label');
+      if (pinLabel) pinLabel.textContent = `⏱ ${formatMediaTimestamp(state.drawerCapturedSec)}`;
+    });
+  }
+  const pinLabel = document.getElementById('drawer-pin-ts-label');
+  if (pinLabel) {
+    const t = preserveSec !== null ? preserveSec : mediaEl?.currentTime || 0;
+    pinLabel.textContent = `⏱ ${formatMediaTimestamp(t)}`;
+  }
+
+  const form = document.getElementById('drawer-comment-form');
+  form?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = state.selectedFile;
+    if (!f) return;
+    const author = (document.getElementById('drawer-reviewer-name')?.value || 'Time').trim();
+    const text = (document.getElementById('drawer-comment-input')?.value || '').trim();
+    if (!text) return;
+    localStorage.setItem(REVIEWER_NAME_KEY, author);
+    const pinCheck = document.getElementById('drawer-pin-ts-check');
+    const tsVal = pinCheck && pinCheck.checked && mediaEl ? state.drawerCapturedSec : null;
+    try {
+      const res = await addFileReviewCommentApi(f.bucket, f.key, { author, text, timestampSec: tsVal });
+      state.drawerReview = res.review;
+      syncFileReviewSummaryLocal(f.bucket, f.key, res.review);
+      renderAll();
+      refreshDrawerReviewUi(tsVal);
+      toast(tsVal !== null ? `Comentário salvo em ${formatMediaTimestamp(tsVal)}!` : 'Comentário adicionado!', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+}
+
+async function openBriefingModal(items, title) {
+  if (!items || items.length === 0) {
+    toast('Nenhum arquivo neste contexto para gerar briefing.', 'info');
+    return;
+  }
+  try {
+    const res = await generateReviewBriefing({ items, title });
+    el.briefingSummaryHint.textContent = `${res.filesWithFeedback} arquivo(s) com ajustes pendentes • ${res.totalOpenComments} comentário(s) aberto(s) • ${res.approvedCount} aprovado(s).`;
+    el.briefingMarkdownOutput.value = res.markdown;
+    openModal('modal-briefing');
+    await copyText(res.markdown, 'Briefing de ajustes');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
 async function selectFile(bucket, key) {
   const file = state.overview?.objects.find((o) => o.bucket === bucket && o.key === key);
   if (!file) return;
   state.selectedFile = file;
+  state.drawerReview = null;
+  state.drawerMediaDuration = 0;
+  state.drawerCapturedSec = 0;
   renderAll();
 
   const navInfo = getPreviewNavInfo(file);
@@ -734,9 +886,18 @@ async function selectFile(bucket, key) {
   const isTextLike = file.category === 'code' || ['csv', 'tsv', 'txt', 'md', 'json'].includes(ext);
 
   renderPreviewDrawer(file, el, null, navInfo);
+  refreshDrawerReviewUi(0);
+  bindDrawerMediaTimeline(0);
 
-  // Inspetor de backups (.zip, .tar.zst, .tar.gz, .tar)
   const id = makeFileId(file.bucket, file.key);
+  fetchFileReview(file.bucket, file.key)
+    .then((res) => {
+      if (!state.selectedFile || makeFileId(state.selectedFile.bucket, state.selectedFile.key) !== id) return;
+      state.drawerReview = res.review;
+      syncFileReviewSummaryLocal(file.bucket, file.key, res.review);
+      refreshDrawerReviewUi();
+    })
+    .catch(() => {});
   if (file.inspectableArchive) {
     state.archiveInspector = { fileId: id, loading: true, error: null, data: null, filter: '' };
     renderArchiveInspector(el.previewInspector, file, state.archiveInspector);
@@ -986,6 +1147,7 @@ function openShareModal(draft) {
   el.shareNoteInput.value = '';
   el.shareExpiresSelect.value = '7d';
   el.shareAllowUpload.checked = false;
+  if (el.shareAllowReview) el.shareAllowReview.checked = true;
 
   const isDrop = draft.kind === 'drop';
   const isFolder = draft.kind === 'folder';
@@ -994,6 +1156,7 @@ function openShareModal(draft) {
   el.modalShareTitle.textContent = isDrop ? 'Receber arquivos de terceiros' : 'Criar Link Curto (/s/)';
   el.shareDropFields.classList.toggle('hidden', !isDrop);
   el.shareAllowUploadRow.classList.toggle('hidden', !isFolder);
+  el.shareAllowReviewRow?.classList.toggle('hidden', isDrop);
 
   if (isDrop) {
     const target = getDefaultUploadTarget();
@@ -1328,6 +1491,24 @@ function bindEvents() {
     renderAll();
   });
 
+  el.reviewFilterSelect?.addEventListener('change', (e) => {
+    state.reviewFilter = e.target.value;
+    syncUrlHash(false);
+    renderAll();
+  });
+
+  el.btnCopyBriefing?.addEventListener('click', () => {
+    if (el.briefingMarkdownOutput.value) copyText(el.briefingMarkdownOutput.value, 'Briefing de ajustes');
+  });
+
+  el.btnBulkBriefing?.addEventListener('click', () => {
+    const selected = getSelectedObjects();
+    openBriefingModal(
+      selected.map((o) => ({ bucket: o.bucket, key: o.key })),
+      `${selected.length} arquivos selecionados`
+    );
+  });
+
   el.sortSelect.addEventListener('change', (e) => {
     state.sort = e.target.value;
     renderAll();
@@ -1525,16 +1706,105 @@ function bindEvents() {
       return;
     }
 
+    const seekDrawerBtn = e.target.closest('[data-drawer-seek]');
+    if (seekDrawerBtn) {
+      e.stopPropagation();
+      const mediaEl = document.getElementById('drawer-media-el');
+      if (mediaEl) {
+        mediaEl.currentTime = Number(seekDrawerBtn.dataset.drawerSeek) || 0;
+        mediaEl.play().catch(() => {});
+      }
+      return;
+    }
+
+    const drawerStatusBtn = e.target.closest('[data-drawer-status]');
+    if (drawerStatusBtn && state.selectedFile) {
+      e.stopPropagation();
+      const f = state.selectedFile;
+      const author = (document.getElementById('drawer-reviewer-name')?.value || localStorage.getItem(REVIEWER_NAME_KEY) || 'Time').trim();
+      const keepSec = document.getElementById('drawer-media-el')?.currentTime ?? null;
+      try {
+        const res = await setFileReviewStatusApi(f.bucket, f.key, drawerStatusBtn.dataset.drawerStatus, author);
+        state.drawerReview = res.review;
+        syncFileReviewSummaryLocal(f.bucket, f.key, res.review);
+        renderAll();
+        refreshDrawerReviewUi(keepSec);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+      return;
+    }
+
+    const drawerResolveBtn = e.target.closest('[data-drawer-resolve]');
+    if (drawerResolveBtn && state.selectedFile) {
+      e.stopPropagation();
+      const f = state.selectedFile;
+      const keepSec = document.getElementById('drawer-media-el')?.currentTime ?? null;
+      try {
+        const res = await toggleFileReviewCommentApi(
+          f.bucket,
+          f.key,
+          drawerResolveBtn.dataset.drawerResolve,
+          drawerResolveBtn.dataset.nextResolved === '1'
+        );
+        state.drawerReview = res.review;
+        syncFileReviewSummaryLocal(f.bucket, f.key, res.review);
+        renderAll();
+        refreshDrawerReviewUi(keepSec);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+      return;
+    }
+
+    const drawerDelBtn = e.target.closest('[data-drawer-del-comment]');
+    if (drawerDelBtn && state.selectedFile) {
+      e.stopPropagation();
+      const f = state.selectedFile;
+      const keepSec = document.getElementById('drawer-media-el')?.currentTime ?? null;
+      try {
+        const res = await deleteFileReviewCommentApi(f.bucket, f.key, drawerDelBtn.dataset.drawerDelComment);
+        state.drawerReview = res.review;
+        syncFileReviewSummaryLocal(f.bucket, f.key, res.review);
+        renderAll();
+        refreshDrawerReviewUi(keepSec);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+      return;
+    }
+
     if (e.target.closest('[data-stop-prop="1"]')) return;
 
     if (e.target.closest('#btn-reset-filters')) {
       state.search = '';
       state.typeFilter = 'all';
+      state.reviewFilter = 'all';
       el.globalSearch.value = '';
+      if (el.reviewFilterSelect) el.reviewFilterSelect.value = 'all';
       el.btnClearSearch.classList.add('hidden');
       el.typeFilters.querySelectorAll('.filter-pill').forEach((p) => p.classList.toggle('active', p.dataset.type === 'all'));
       syncUrlHash(false);
       renderAll();
+      return;
+    }
+
+    if (e.target.closest('#btn-briefing-current-project')) {
+      const proj = state.overview.projects.find((p) => p.id === state.nav.projectId);
+      await openBriefingModal(
+        state.currentVisibleFiles.map((f) => ({ bucket: f.bucket, key: f.key })),
+        proj?.name || 'Projeto'
+      );
+      return;
+    }
+
+    if (e.target.closest('#btn-briefing-current-folder')) {
+      const bName = state.nav.bucket;
+      const pref = state.nav.prefix || '';
+      const scoped = state.overview.objects
+        .filter((o) => o.bucket === bName && o.key.startsWith(pref))
+        .map((o) => ({ bucket: o.bucket, key: o.key }));
+      await openBriefingModal(scoped, `${bName}/${pref}`);
       return;
     }
 
@@ -1779,6 +2049,7 @@ function bindEvents() {
       prefix: d.kind === 'drop' ? el.shareDropPrefix.value.trim() : d.prefix ?? null,
       items: d.items || null,
       allowUpload: d.kind === 'drop' ? true : el.shareAllowUpload.checked,
+      allowReview: d.kind === 'drop' ? false : el.shareAllowReview ? el.shareAllowReview.checked : true,
     };
 
     try {

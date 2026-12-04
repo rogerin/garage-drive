@@ -8,8 +8,9 @@ Construído em **HTML, CSS e JavaScript puro** com uma ponte Node.js **zero-depe
 
 ---
 
-## Principais recursos (v2.0)
+## Principais recursos (v2.1)
 
+- **Modo Review & Aprovação estilo *Frame.io*:** comente no **segundo exato do vídeo** (`00:14`) com auto-pause e marcadores clicáveis na timeline, aprove ou peça ajustes em 1 clique (`✓ Aprovado` / `🛠️ Pedir Ajuste`) direto nos links públicos `/s/:code` ou no painel, filtre criativos por status de aprovação e gere em 1 clique um **Briefing/Prompt em Markdown** pronto para agentes de IA ou editores.
 - **Todos os buckets em um só lugar + Projetos agrupados:** visão consolidada de espaço ocupado, contagem de objetos e agrupamento inteligente por projetos (via `projects.json` + detecção automática por prefixo).
 - **Seleção em Lote + Streaming `.zip` sem disco:** checkboxes, `Shift+Clique` e `⌘A`, barra de ações em massa (**Mover em lote**, **Excluir em lote**, **Copiar todos os links**) e **Download em `.zip` via streaming direto** de qualquer pasta, projeto ou seleção de arquivos (zero uso de disco temporário no servidor).
 - **Links Curtos de Entrega & Recebimento (`/s/:code`):** páginas públicas limpas com escolha de validade (`1h`, `24h`, `7d`, `30d`, `permanente`) para compartilhar um arquivo, pasta ou coleção (com player de vídeo e download `.zip`) — além de **Links de Recebimento (Drop Request)** para terceiros enviarem arquivos grandes direto para uma pasta sua sem ter acesso ao restante do Drive.

@@ -196,6 +196,14 @@
 
         <div class="toolbar-controls">
           <span class="paste-hint" title="Copie um print ou arquivo e aperte ⌘V / Ctrl+V para subir e gerar link na hora">Dica: <strong>⌘V</strong> envia print/arquivo</span>
+          <label class="sr-only" for="review-filter-select">Filtrar por aprovação</label>
+          <select id="review-filter-select" class="select-control" title="Filtrar por status de revisão e aprovação">
+            <option value="all">Revisão: Todos</option>
+            <option value="approved">✓ Aprovados</option>
+            <option value="changes">🛠️ Pedir Ajuste</option>
+            <option value="comments">💬 Com comentários abertos</option>
+            <option value="pending">⏳ Em Revisão</option>
+          </select>
           <label class="sr-only" for="sort-select">Ordenar por</label>
           <select id="sort-select" class="select-control">
             <option value="date-desc">Mais recentes</option>
@@ -240,6 +248,13 @@
         </div>
       </div>
       <div id="preview-stage" class="preview-stage"></div>
+      <div id="preview-timeline-wrap" class="preview-timeline-wrap hidden">
+        <div class="timeline-pin-bar" id="drawer-timeline-bar" title="Marcadores de comentários no tempo">
+          <div id="drawer-timeline-progress" class="timeline-pin-progress" style="width:0%"></div>
+          <div id="drawer-timeline-pins"></div>
+        </div>
+      </div>
+      <div id="preview-review-section" class="preview-review-section"></div>
       <div id="preview-actions" class="preview-actions"></div>
       <div id="preview-inspector" class="preview-inspector hidden"></div>
       <div id="preview-meta" class="preview-meta"></div>
@@ -256,6 +271,7 @@
     <div class="bulk-buttons">
       <button id="btn-bulk-zip" class="btn-primary-cyan bulk-cta" type="button">Baixar .zip</button>
       <button id="btn-bulk-share" class="btn-secondary bulk-sec" type="button">Compartilhar (/s/)</button>
+      <button id="btn-bulk-briefing" class="btn-secondary bulk-sec" type="button" title="Gerar prompt/briefing com todos os ajustes pendentes">Briefing IA</button>
       <button id="btn-bulk-links" class="btn-secondary bulk-sec" type="button">Copiar Links</button>
       <button id="btn-bulk-move" class="btn-secondary bulk-sec" type="button">Mover</button>
       <button id="btn-bulk-delete" class="btn-danger" type="button">Excluir</button>
@@ -376,6 +392,11 @@
           <label for="share-note-input">Mensagem / instruções (opcional)</label>
           <input id="share-note-input" type="text" class="input-control" placeholder="ex.: Vídeos finais aprovados para publicação" />
         </div>
+
+        <label id="share-allow-review-row" class="checkbox-row">
+          <input id="share-allow-review" type="checkbox" checked />
+          <span>Habilitar aprovação (Aprovado / Ajustar) e comentários no segundo exato do vídeo</span>
+        </label>
 
         <label id="share-allow-upload-row" class="checkbox-row hidden">
           <input id="share-allow-upload" type="checkbox" />
@@ -519,6 +540,27 @@
       <div class="modal-footer">
         <button class="btn-secondary" data-close-modal="modal-delete" type="button">Cancelar</button>
         <button id="btn-confirm-delete" class="btn-danger" type="button">Excluir definitivamente</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: BRIEFING DE AJUSTES P/ IA OU EDITOR -->
+  <div id="modal-briefing" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-briefing-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <span class="modal-kicker">REVISÃO &amp; AUTOMAÇÃO</span>
+          <h2 id="modal-briefing-title">Briefing de Ajustes para IA / Editor</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-briefing" type="button" aria-label="Fechar">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="briefing-summary-hint" class="modal-hint"></p>
+        <textarea id="briefing-markdown-output" class="input-control mono briefing-textarea" rows="12" readonly></textarea>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close-modal="modal-briefing" type="button">Fechar</button>
+        <button id="btn-copy-briefing" class="btn-primary-cyan" type="button" style="width:auto">Copiar Briefing / Prompt</button>
       </div>
     </div>
   </div>
