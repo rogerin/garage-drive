@@ -28,8 +28,8 @@ const TOUR_STEPS = [
     body: `
       <p>Na barra esquerda você navega de três formas complementares:</p>
       <ul class="tour-bullets">
-        <li><strong>Projetos Agrupados:</strong> junta tudo de um produto ou campanha em 1 clique;</li>
-        <li><strong>Buckets S3:</strong> estrutura real de pastas e subpastas do armazenamento;</li>
+        <li><strong>Projetos Agrupados (Tree):</strong> clique nas setas <code>▸</code> para expandir a árvore de pastas e subpastas de cada projeto (ou no botão <em>Árvore</em> para abrir todas);</li>
+        <li><strong>Buckets S3:</strong> estrutura física real de cada bucket do armazenamento;</li>
         <li><strong>Links Compartilhados:</strong> veja quantos acessos cada link público teve e revogue quando quiser.</li>
       </ul>
     `,

@@ -23,6 +23,199 @@ export function makeFileId(bucket, key) {
   return `${bucket}::${key}`;
 }
 
+export function buildProjectTree(project, projObjects, folderMarkers = []) {
+  const multiBucket = (project.buckets || []).length > 1;
+
+  // Quando o projeto usa 1 único bucket e todos os objetos compartilham uma raiz profunda (ex.: cliente/pasta/),
+  // remove os níveis redundantes vazios para abrir direto nas pastas reais do projeto.
+  let sharedBasePrefix = '';
+  if (!multiBucket && projObjects.length > 0) {
+    const dirSplits = projObjects.map((o) => {
+      const parts = o.key.split('/');
+      parts.pop();
+      return parts;
+    });
+    const first = dirSplits[0] || [];
+    let commonLen = first.length;
+    for (let i = 1; i < dirSplits.length; i += 1) {
+      const cur = dirSplits[i];
+      commonLen = Math.min(commonLen, cur.length);
+      for (let j = 0; j < commonLen; j += 1) {
+        if (cur[j] !== first[j]) {
+          commonLen = j;
+          break;
+        }
+      }
+    }
+    if (commonLen > 0) {
+      sharedBasePrefix = first.slice(0, commonLen).join('/') + '/';
+    }
+  }
+
+  const root = {
+    name: project.name,
+    relPath: '',
+    bucket: !multiBucket ? project.buckets[0] || '' : '',
+    s3Prefix: sharedBasePrefix,
+    count: projObjects.length,
+    bytes: 0,
+    childrenMap: new Map(),
+    directFiles: [],
+    allFiles: projObjects,
+  };
+
+  function ensureFolderPath(bucket, virtualDirSegs, addSize = 0, addCount = 0, fileObj = null) {
+    let cursor = root;
+    let accRel = '';
+    for (let i = 0; i < virtualDirSegs.length; i += 1) {
+      const seg = virtualDirSegs[i];
+      accRel += `${seg}/`;
+      if (!cursor.childrenMap.has(seg)) {
+        let nodeBucket = bucket;
+        let nodeS3Prefix = '';
+        if (multiBucket) {
+          const slashIdx = accRel.indexOf('/');
+          nodeBucket = accRel.slice(0, slashIdx);
+          nodeS3Prefix = accRel.slice(slashIdx + 1);
+        } else {
+          nodeBucket = bucket;
+          nodeS3Prefix = `${sharedBasePrefix}${accRel}`;
+        }
+        cursor.childrenMap.set(seg, {
+          name: seg,
+          relPath: accRel,
+          bucket: nodeBucket,
+          s3Prefix: nodeS3Prefix,
+          count: 0,
+          bytes: 0,
+          childrenMap: new Map(),
+          directFiles: [],
+          allFiles: [],
+        });
+      }
+      const nextNode = cursor.childrenMap.get(seg);
+      nextNode.count += addCount;
+      nextNode.bytes += addSize;
+      if (fileObj) nextNode.allFiles.push(fileObj);
+      cursor = nextNode;
+    }
+    return cursor;
+  }
+
+  for (const obj of projObjects) {
+    root.bytes += obj.size || 0;
+    const virtualFull = multiBucket
+      ? `${obj.bucket}/${obj.key}`
+      : obj.key.startsWith(sharedBasePrefix)
+      ? obj.key.slice(sharedBasePrefix.length)
+      : obj.key;
+
+    const segs = virtualFull.split('/').filter(Boolean);
+    const fileName = segs.pop();
+    const leafFolder = ensureFolderPath(obj.bucket, segs, obj.size || 0, 1, obj);
+    if (fileName !== undefined) {
+      leafFolder.directFiles.push(obj);
+    }
+  }
+
+  // Inclui pastas vazias recém-criadas (.keep) pertencentes aos prefixos deste projeto
+  const projBuckets = new Set(project.buckets || []);
+  const projPrefixes = project.prefixes || [];
+  for (const m of folderMarkers) {
+    if (!projBuckets.has(m.bucket)) continue;
+    const matchesProj =
+      (!multiBucket && sharedBasePrefix && m.prefix.startsWith(sharedBasePrefix)) ||
+      projPrefixes.some((pr) => `${m.bucket}/${m.prefix}`.startsWith(pr));
+    if (!matchesProj) continue;
+
+    const virtualMarker = multiBucket
+      ? `${m.bucket}/${m.prefix}`
+      : m.prefix.startsWith(sharedBasePrefix)
+      ? m.prefix.slice(sharedBasePrefix.length)
+      : m.prefix;
+    const segs = virtualMarker.split('/').filter(Boolean);
+    if (segs.length > 0) {
+      ensureFolderPath(m.bucket, segs, 0, 0, null);
+    }
+  }
+
+  function finalize(node) {
+    const children = Array.from(node.childrenMap.values())
+      .map(finalize)
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    return {
+      name: node.name,
+      relPath: node.relPath,
+      bucket: node.bucket,
+      s3Prefix: node.s3Prefix,
+      count: node.count,
+      bytes: node.bytes,
+      children,
+      directFiles: node.directFiles,
+      allFiles: node.allFiles,
+    };
+  }
+
+  return finalize(root);
+}
+
+export function findProjectTreeNode(treeRoot, relPath) {
+  if (!relPath) return treeRoot;
+  const segs = String(relPath).split('/').filter(Boolean);
+  let cur = treeRoot;
+  for (const seg of segs) {
+    const next = (cur.children || []).find((c) => c.name === seg);
+    if (!next) return treeRoot;
+    cur = next;
+  }
+  return cur;
+}
+
+function renderSidebarSubtreeNodes(projectId, nodes, state, depth = 1) {
+  if (!nodes || nodes.length === 0) return '';
+  const expanded = state.expandedTreeNodes || new Set();
+  const activeProj = state.nav.mode === 'project' && state.nav.projectId === projectId;
+  const activePath = activeProj ? state.nav.projectPath || '' : null;
+
+  return `
+    <div class="tree-branch" role="group">
+      ${nodes
+        .map((n) => {
+          const nodeKey = `node::${projectId}::${n.relPath}`;
+          const hasSub = n.children && n.children.length > 0;
+          const isOpen = hasSub && expanded.has(nodeKey);
+          const isCurrent = activePath === n.relPath;
+          const padLeft = 14 + depth * 13;
+
+          return `
+            <div class="tree-node-wrap">
+              <div class="tree-row${isCurrent ? ' active' : ''}" style="padding-left:${padLeft}px">
+                ${
+                  hasSub
+                    ? `<button class="tree-twisty${isOpen ? ' open' : ''}" data-toggle-tree="${escapeHtml(nodeKey)}" type="button" aria-label="${isOpen ? 'Recolher pasta' : 'Expandir pasta'}">▸</button>`
+                    : `<span class="tree-twisty-spacer" aria-hidden="true"></span>`
+                }
+                <button
+                  class="tree-label-btn"
+                  data-open-proj-node="${escapeHtml(projectId)}"
+                  data-proj-rel="${escapeHtml(n.relPath)}"
+                  type="button"
+                  title="${escapeHtml(n.name)} (${formatNumber(n.count)} itens • ${formatBytes(n.bytes)})"
+                >
+                  <span class="tree-folder-ico" aria-hidden="true">${folderIconSvg(13)}</span>
+                  <span class="nav-text">${escapeHtml(n.name)}</span>
+                  <span class="tree-mini-count">${formatNumber(n.count)}</span>
+                </button>
+              </div>
+              ${isOpen ? renderSidebarSubtreeNodes(projectId, n.children, state, depth + 1) : ''}
+            </div>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
 export function renderSidebar(state, elements) {
   const { overview, nav, favorites } = state;
   if (!overview) return;
@@ -54,15 +247,37 @@ export function renderSidebar(state, elements) {
     elements.storageLinks.classList.add('hidden');
   }
 
+  const expanded = state.expandedTreeNodes || new Set();
   elements.sidebarProjects.innerHTML = overview.projects
     .map((p) => {
-      const active = nav.mode === 'project' && nav.projectId === p.id ? ' active' : '';
+      const projFiles = overview.objects.filter((o) => o.projectId === p.id);
+      const tree = buildProjectTree(p, projFiles, overview.folderMarkers || []);
+      const hasSub = tree.children.length > 0;
+      const rootKey = `proj::${p.id}`;
+      const isOpen = hasSub && expanded.has(rootKey);
+      const isProjActive = nav.mode === 'project' && nav.projectId === p.id && !nav.projectPath;
+
       return `
-        <button class="nav-item${active}" data-open-project="${escapeHtml(p.id)}" type="button" title="${escapeHtml(p.name)} (${formatBytes(p.totalBytes)})">
-          <span class="nav-dot" style="background:${escapeHtml(p.color)}"></span>
-          <span class="nav-text">${escapeHtml(p.name)}</span>
-          <span class="nav-badge">${formatNumber(p.objectCount)}</span>
-        </button>
+        <div class="tree-project-block">
+          <div class="tree-project-row${isProjActive ? ' active' : ''}">
+            ${
+              hasSub
+                ? `<button class="tree-twisty${isOpen ? ' open' : ''}" data-toggle-tree="${escapeHtml(rootKey)}" type="button" title="${isOpen ? 'Recolher pastas do projeto' : 'Expandir pastas e subpastas'}">▸</button>`
+                : `<span class="tree-twisty-spacer" aria-hidden="true"></span>`
+            }
+            <button
+              class="tree-project-btn"
+              data-open-project="${escapeHtml(p.id)}"
+              type="button"
+              title="${escapeHtml(p.name)} (${formatBytes(p.totalBytes)})"
+            >
+              <span class="nav-dot" style="background:${escapeHtml(p.color)}"></span>
+              <span class="nav-text">${escapeHtml(p.name)}</span>
+              <span class="nav-badge">${formatNumber(p.objectCount)}</span>
+            </button>
+          </div>
+          ${isOpen ? renderSidebarSubtreeNodes(p.id, tree.children, state, 1) : ''}
+        </div>
       `;
     })
     .join('');
@@ -311,6 +526,55 @@ export function renderExplorerHeader({ title, subtitle, breadcrumbsHtml, actions
       <div class="page-actions">${actionsHtml}</div>
     </div>
     ${subfiltersHtml}
+  `;
+}
+
+export function renderProjectFoldersSection(projectId, childNodes) {
+  if (!childNodes || childNodes.length === 0) return '';
+  return `
+    <div class="folders-grid">
+      ${childNodes
+        .map(
+          (n) => `
+          <div
+            class="folder-tile"
+            data-open-proj-node="${escapeHtml(projectId)}"
+            data-proj-rel="${escapeHtml(n.relPath)}"
+          >
+            <span class="folder-icon">${folderIconSvg(22)}</span>
+            <div class="folder-meta">
+              <div class="folder-name" title="${escapeHtml(n.name)}">${escapeHtml(n.name)}</div>
+              <div class="folder-sub">${formatNumber(n.count)} itens • ${formatBytes(n.bytes || 0)}</div>
+            </div>
+            ${
+              n.bucket
+                ? `<div class="folder-tile-actions" data-stop-prop="1">
+                    <button
+                      class="row-icon-btn"
+                      data-share-folder-bucket="${escapeHtml(n.bucket)}"
+                      data-share-folder-prefix="${escapeHtml(n.s3Prefix || '')}"
+                      data-share-folder-name="${escapeHtml(n.name)}"
+                      type="button"
+                      title="Compartilhar pasta (/s/)"
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+                    </button>
+                    <a
+                      class="row-icon-btn"
+                      href="${escapeHtml(getFolderZipUrl(n.bucket, n.s3Prefix || ''))}"
+                      title="Baixar pasta em .zip"
+                      data-stop-prop="1"
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                    </a>
+                  </div>`
+                : ''
+            }
+          </div>
+        `
+        )
+        .join('')}
+    </div>
   `;
 }
 

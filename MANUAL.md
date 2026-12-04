@@ -11,7 +11,7 @@ Guia prático completo para aproveitar todos os recursos de produtividade do **G
    - **Recentes:** últimos 120 arquivos publicados em qualquer bucket.
    - **Favoritos:** itens marcados com estrela (`★`) neste navegador.
    - **Links Compartilhados:** painel central de todos os links curtos `/s/:code` criados, com contagem de acessos e revogação em 1 clique.
-   - **Projetos Agrupados:** reúne arquivos por projeto (regras em `projects.json` + detecção automática pelo 1º nível de pasta), mesmo distribuídos entre buckets diferentes.
+   - **Projetos Agrupados (Tree View):** reúne arquivos por projeto (regras em `projects.json` + detecção automática) em uma **árvore expansível de pastas e subpastas** (`▸` / `▾`) tanto na barra lateral quanto na área central (com opção de alternar entre *Pastas & Subpastas* e *Todos os arquivos*).
    - **Buckets S3:** navegação completa por pastas virtuais e criação de novos buckets (`+ Novo`).
 2. **Barra Superior:**
    - Busca instantânea por nome, caminho, bucket ou projeto;

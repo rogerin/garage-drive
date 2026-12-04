@@ -103,9 +103,14 @@
         <div class="nav-group">
           <div class="nav-group-header">
             <span class="nav-group-label">PROJETOS AGRUPADOS</span>
-            <span id="nav-projects-count" class="nav-mini-count">0</span>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span id="nav-projects-count" class="nav-mini-count">0</span>
+              <button id="btn-toggle-all-proj-trees" class="nav-action-btn" type="button" title="Expandir ou recolher todas as pastas dos projetos">
+                Árvore
+              </button>
+            </div>
           </div>
-          <div id="sidebar-projects" class="nav-list">
+          <div id="sidebar-projects" class="nav-list tree-root-list">
             <div class="nav-skeleton">Carregando projetos…</div>
           </div>
         </div>

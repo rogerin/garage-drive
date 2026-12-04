@@ -3322,3 +3322,144 @@ body {
     display: none;
   }
 }
+
+
+/* ==========================================================================
+   Garage Drive v2.3 — Tree View em Projetos Agrupados (Pastas & Subpastas)
+   ========================================================================== */
+
+.tree-root-list {
+  gap: 3px;
+}
+
+.tree-project-block {
+  display: flex;
+  flex-direction: column;
+}
+
+.tree-project-row,
+.tree-row {
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+  transition: background 0.12s ease;
+}
+
+.tree-project-row:hover,
+.tree-row:hover {
+  background: var(--brand-surface-dark);
+}
+
+.tree-project-row.active,
+.tree-row.active {
+  background: var(--brand-surface-dark-hover);
+  box-shadow: inset 3px 0 0 var(--brand-cyan);
+}
+
+.tree-twisty {
+  width: 22px;
+  height: 28px;
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.58);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.15s ease, color 0.12s ease;
+}
+
+.tree-twisty:hover {
+  color: var(--brand-cyan);
+}
+
+.tree-twisty.open {
+  transform: rotate(90deg);
+  color: var(--brand-cyan);
+}
+
+.tree-twisty-spacer {
+  width: 22px;
+  height: 28px;
+  flex-shrink: 0;
+}
+
+.tree-project-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px 7px 2px;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.88);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tree-project-row.active .tree-project-btn {
+  color: var(--brand-white);
+  font-weight: 600;
+}
+
+.tree-branch {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.tree-branch::before {
+  content: '';
+  position: absolute;
+  left: 16px;
+  top: 2px;
+  bottom: 4px;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.11);
+  pointer-events: none;
+}
+
+.tree-label-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 5px 2px;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.75);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tree-row:hover .tree-label-btn,
+.tree-row.active .tree-label-btn {
+  color: var(--brand-white);
+}
+
+.tree-folder-ico {
+  display: inline-flex;
+  color: rgba(0, 222, 254, 0.78);
+  flex-shrink: 0;
+}
+
+.tree-row.active .tree-folder-ico {
+  color: var(--brand-cyan);
+}
+
+.tree-mini-count {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.46);
+  flex-shrink: 0;
+}

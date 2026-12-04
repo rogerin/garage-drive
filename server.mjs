@@ -1952,7 +1952,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         service: 'garage-drive',
-        version: '2.2.0',
+        version: '2.3.0',
         appName: config.appName,
         configured: Boolean(config.accessKeyId && config.secretAccessKey),
       });

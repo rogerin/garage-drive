@@ -34,6 +34,8 @@ import {
 } from './api.js';
 import { CATEGORY_LABELS, categoryIconSvg, escapeHtml, folderIconSvg, formatBytes, formatMediaTimestamp, formatNumber, getExtension } from './format.js';
 import {
+  buildProjectTree,
+  findProjectTreeNode,
   makeFileId,
   renderArchiveInspector,
   renderDrawerTimelinePins,
@@ -43,6 +45,7 @@ import {
   renderOverview,
   renderPreviewDrawer,
   renderPreviewReviewSection,
+  renderProjectFoldersSection,
   renderSharesView,
   renderSidebar,
 } from './ui.js';
@@ -50,8 +53,25 @@ import { maybeAutoStartTour, startGuidedTour } from './tour.js';
 
 const STORAGE_FAV_KEY = 'garage-drive:favorites';
 const STORAGE_VIEW_KEY = 'garage-drive:view-mode';
+const STORAGE_TREE_KEY = 'garage-drive:expanded-tree';
 const REVIEWER_NAME_KEY = 'garage-drive:reviewer-name';
 const UPLOAD_CONCURRENCY = 2;
+
+function loadExpandedTree() {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(STORAGE_TREE_KEY) || '[]'));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveExpandedTree(set) {
+  try {
+    localStorage.setItem(STORAGE_TREE_KEY, JSON.stringify(Array.from(set)));
+  } catch {
+    // ignore
+  }
+}
 
 function loadFavorites() {
   try {
@@ -75,10 +95,13 @@ const state = {
   nav: {
     mode: 'overview',
     projectId: null,
+    projectPath: '',
     projectBucketFilter: 'all',
     bucket: null,
     prefix: '',
   },
+  projectFlatMode: false,
+  expandedTreeNodes: loadExpandedTree(),
   search: '',
   typeFilter: 'all',
   reviewFilter: 'all',
@@ -266,6 +289,7 @@ function buildHashFromState() {
     if (nav.prefix) p.set('prefix', nav.prefix);
   } else if (nav.mode === 'project' && nav.projectId) {
     p.set('project', nav.projectId);
+    if (nav.projectPath) p.set('sub', nav.projectPath);
     if (nav.projectBucketFilter && nav.projectBucketFilter !== 'all') p.set('b', nav.projectBucketFilter);
   } else if (nav.mode && nav.mode !== 'overview') {
     p.set('view', nav.mode);
@@ -303,9 +327,13 @@ function applyStateFromHash() {
     } else if (p.has('project')) {
       state.nav.mode = 'project';
       state.nav.projectId = p.get('project') || null;
+      state.nav.projectPath = p.get('sub') || '';
       state.nav.projectBucketFilter = p.get('b') || 'all';
       state.nav.bucket = null;
       state.nav.prefix = '';
+      if (state.nav.projectId) {
+        ensureProjectAncestorsExpanded(state.nav.projectId, state.nav.projectPath);
+      }
     } else if (p.has('view')) {
       state.nav.mode = p.get('view') || 'overview';
       state.nav.bucket = null;
@@ -485,6 +513,20 @@ function splitIntoVirtualFolders(bucket, prefix, bucketObjects) {
   return { folders, directFiles };
 }
 
+function ensureProjectAncestorsExpanded(projectId, relPath = '') {
+  if (!projectId) return;
+  state.expandedTreeNodes.add(`proj::${projectId}`);
+  if (relPath) {
+    const segs = String(relPath).split('/').filter(Boolean);
+    let acc = '';
+    for (const s of segs) {
+      acc += `${s}/`;
+      state.expandedTreeNodes.add(`node::${projectId}::${acc}`);
+    }
+  }
+  saveExpandedTree(state.expandedTreeNodes);
+}
+
 function getDefaultUploadTarget() {
   if (state.nav.mode === 'bucket' && state.nav.bucket) {
     return { bucket: state.nav.bucket, prefix: state.nav.prefix || '' };
@@ -492,6 +534,12 @@ function getDefaultUploadTarget() {
   if (state.nav.mode === 'project' && state.overview) {
     const p = state.overview.projects.find((item) => item.id === state.nav.projectId);
     if (p && p.buckets.length > 0) {
+      const pFiles = state.overview.objects.filter((o) => o.projectId === p.id);
+      const tree = buildProjectTree(p, pFiles, state.overview.folderMarkers || []);
+      const curNode = findProjectTreeNode(tree, state.nav.projectPath || '');
+      if (curNode && curNode.bucket) {
+        return { bucket: curNode.bucket, prefix: curNode.s3Prefix || '' };
+      }
       const preferredBucket = state.nav.projectBucketFilter !== 'all' ? state.nav.projectBucketFilter : p.buckets[0];
       const matchingPrefix = (p.prefixes || []).find((pr) => pr.startsWith(`${preferredBucket}/`));
       const prefix = matchingPrefix ? matchingPrefix.slice(preferredBucket.length + 1) : '';
@@ -631,43 +679,83 @@ function renderAll() {
       return;
     }
 
-    let projFiles = state.overview.objects.filter((o) => o.projectId === project.id);
-    if (state.nav.projectBucketFilter !== 'all') {
-      projFiles = projFiles.filter((o) => o.bucket === state.nav.projectBucketFilter);
+    const allProjFiles = state.overview.objects.filter((o) => o.projectId === project.id);
+    const tree = buildProjectTree(project, allProjFiles, state.overview.folderMarkers || []);
+    const curNode = findProjectTreeNode(tree, state.nav.projectPath || '');
+    const activeRel = curNode.relPath || '';
+    if (activeRel !== (state.nav.projectPath || '')) {
+      state.nav.projectPath = activeRel;
     }
-    const filtered = applyFiltersAndSort(projFiles);
-    state.currentVisibleFiles = filtered;
 
-    const bucketFilterPills =
-      project.buckets.length > 1
-        ? `
-          <div class="subfilter-strip">
-            <span class="subfilter-label">Buckets deste projeto:</span>
-            <button class="filter-pill${state.nav.projectBucketFilter === 'all' ? ' active' : ''}" data-project-bucket="all" type="button">Todos (${project.buckets.length})</button>
-            ${project.buckets
-              .map(
-                (bn) =>
-                  `<button class="filter-pill mono${state.nav.projectBucketFilter === bn ? ' active' : ''}" data-project-bucket="${escapeHtml(bn)}" type="button">${escapeHtml(bn)}</button>`
-              )
-              .join('')}
-          </div>
-        `
-        : '';
+    // Breadcrumbs interativos do Projeto + Pastas & Subpastas
+    const crumbs = [
+      `<button class="crumb-btn" data-nav="overview" type="button">Meu Drive</button>`,
+      `<span class="crumb-sep">›</span>`,
+      `<button class="crumb-btn${!activeRel ? ' current' : ''}" data-open-project="${escapeHtml(project.id)}" type="button">${escapeHtml(project.name)}</button>`,
+    ];
+    if (activeRel) {
+      const segs = activeRel.split('/').filter(Boolean);
+      let acc = '';
+      segs.forEach((seg, idx) => {
+        acc += `${seg}/`;
+        const isLast = idx === segs.length - 1;
+        crumbs.push(`<span class="crumb-sep">›</span>`);
+        crumbs.push(
+          `<button class="crumb-btn${isLast ? ' current' : ''}" data-open-proj-node="${escapeHtml(project.id)}" data-proj-rel="${escapeHtml(acc)}" type="button">${escapeHtml(seg)}</button>`
+        );
+      });
+    }
+
+    const hasSubtreeFolders = tree.children.length > 0;
+    const modeStripHtml = hasSubtreeFolders
+      ? `
+        <div class="subfilter-strip">
+          <span class="subfilter-label">Modo do projeto:</span>
+          <button class="filter-pill${!state.projectFlatMode ? ' active' : ''}" data-proj-view-mode="tree" type="button">📁 Pastas &amp; Subpastas</button>
+          <button class="filter-pill${state.projectFlatMode ? ' active' : ''}" data-proj-view-mode="flat" type="button">📄 Todos os arquivos (${formatNumber(allProjFiles.length)})</button>
+        </div>
+      `
+      : '';
+
+    const actionsHtml = `
+      <button class="btn-secondary" id="btn-briefing-current-project" type="button" title="Gerar prompt de ajustes pendentes para IA ou editor">Briefing IA</button>
+      <button class="btn-secondary" id="btn-zip-current-project" type="button">Baixar .zip</button>
+      <button class="btn-secondary" id="btn-share-current-project" type="button">Compartilhar (/s/)</button>
+      ${curNode.bucket ? `<button class="btn-secondary" id="btn-open-new-folder" type="button">+ Nova Pasta</button>` : ''}
+      <button class="btn-primary-navy" id="btn-hero-upload" type="button">+ Enviar aqui</button>
+    `;
+
+    const scopedAllInNode = curNode.allFiles || allProjFiles;
+
+    if (state.projectFlatMode || hasGlobalFilter || !hasSubtreeFolders) {
+      const filtered = applyFiltersAndSort(scopedAllInNode);
+      state.currentVisibleFiles = filtered;
+      el.workspace.innerHTML = `
+        ${renderExplorerHeader({
+          title: activeRel ? curNode.name : project.name,
+          subtitle: `${project.description} • ${formatNumber(filtered.length)} arquivo(s) (${formatBytes(filtered.reduce((a, b) => a + b.size, 0))})`,
+          breadcrumbsHtml: crumbs.join(''),
+          actionsHtml,
+          subfiltersHtml: modeStripHtml,
+        })}
+        ${renderFilesCollection(filtered, state)}
+      `;
+      return;
+    }
+
+    const sortedDirect = applyFiltersAndSort(curNode.directFiles || []);
+    state.currentVisibleFiles = sortedDirect;
 
     el.workspace.innerHTML = `
       ${renderExplorerHeader({
-        title: project.name,
-        subtitle: `${project.description} • ${formatNumber(filtered.length)} arquivos (${formatBytes(filtered.reduce((a, b) => a + b.size, 0))})`,
-        breadcrumbsHtml: `<button class="crumb-btn" data-nav="overview" type="button">Meu Drive</button><span class="crumb-sep">›</span><span class="crumb-btn">Projetos</span><span class="crumb-sep">›</span><span class="crumb-btn current">${escapeHtml(project.name)}</span>`,
-        actionsHtml: `
-          <button class="btn-secondary" id="btn-briefing-current-project" type="button" title="Gerar prompt de ajustes pendentes para IA ou editor">Briefing IA</button>
-          <button class="btn-secondary" id="btn-zip-current-project" type="button">Baixar .zip</button>
-          <button class="btn-secondary" id="btn-share-current-project" type="button">Compartilhar (/s/)</button>
-          <button class="btn-primary-navy" id="btn-hero-upload" type="button">+ Enviar aqui</button>
-        `,
-        subfiltersHtml: bucketFilterPills,
+        title: activeRel ? curNode.name : project.name,
+        subtitle: `${formatNumber(curNode.children.length)} pasta(s) • ${formatNumber(sortedDirect.length)} arquivo(s) neste nível • Total no ramo: ${formatBytes(curNode.bytes)}`,
+        breadcrumbsHtml: crumbs.join(''),
+        actionsHtml,
+        subfiltersHtml: modeStripHtml,
       })}
-      ${renderFilesCollection(filtered, state)}
+      ${renderProjectFoldersSection(project.id, curNode.children)}
+      ${sortedDirect.length > 0 || curNode.children.length === 0 ? renderFilesCollection(sortedDirect, state) : ''}
     `;
     return;
   }
@@ -1314,16 +1402,30 @@ function openCommandPalette() {
   setTimeout(() => el.paletteInput.focus(), 20);
 }
 
-function navigateTo({ mode, projectId = null, bucket = null, prefix = '' }) {
+function navigateTo({ mode, projectId = null, projectPath = '', bucket = null, prefix = '' }) {
   state.nav.mode = mode;
   state.nav.projectId = projectId;
+  state.nav.projectPath = projectPath || '';
   state.nav.projectBucketFilter = 'all';
   state.nav.bucket = bucket;
   state.nav.prefix = prefix;
   state.lastCheckedIdx = null;
+  if (mode === 'project' && projectId) {
+    ensureProjectAncestorsExpanded(projectId, projectPath);
+  }
   el.sidebar.classList.remove('open');
   syncUrlHash(true);
   renderAll();
+}
+
+function getActiveProjectSubtreeFiles() {
+  if (!state.overview || state.nav.mode !== 'project') return [];
+  const project = state.overview.projects.find((p) => p.id === state.nav.projectId);
+  if (!project) return [];
+  const allProjFiles = state.overview.objects.filter((o) => o.projectId === project.id);
+  const tree = buildProjectTree(project, allProjFiles, state.overview.folderMarkers || []);
+  const curNode = findProjectTreeNode(tree, state.nav.projectPath || '');
+  return curNode.allFiles || allProjFiles;
 }
 
 // ---------------------------------------------------------------------------
@@ -1804,9 +1906,10 @@ function bindEvents() {
 
     if (e.target.closest('#btn-briefing-current-project')) {
       const proj = state.overview.projects.find((p) => p.id === state.nav.projectId);
+      const targetFiles = getActiveProjectSubtreeFiles();
       await openBriefingModal(
-        state.currentVisibleFiles.map((f) => ({ bucket: f.bucket, key: f.key })),
-        proj?.name || 'Projeto'
+        targetFiles.map((f) => ({ bucket: f.bucket, key: f.key })),
+        state.nav.projectPath ? `${proj?.name} / ${state.nav.projectPath}` : proj?.name || 'Projeto'
       );
       return;
     }
@@ -1836,22 +1939,30 @@ function bindEvents() {
       return;
     }
     if (e.target.closest('#btn-zip-current-project')) {
-      if (state.currentVisibleFiles.length) {
+      const targetFiles = getActiveProjectSubtreeFiles();
+      if (targetFiles.length) {
         const proj = state.overview.projects.find((p) => p.id === state.nav.projectId);
+        const label = state.nav.projectPath
+          ? state.nav.projectPath.replace(/\/+$/, '').split('/').pop()
+          : proj?.id || 'projeto';
         triggerStreamingZipDownload({
-          filename: `${proj?.id || 'projeto'}.zip`,
-          items: state.currentVisibleFiles.map((f) => ({ bucket: f.bucket, key: f.key, archivePath: f.key })),
+          filename: `${label}.zip`,
+          items: targetFiles.map((f) => ({ bucket: f.bucket, key: f.key, archivePath: f.key })),
         });
       }
       return;
     }
     if (e.target.closest('#btn-share-current-project')) {
-      if (state.currentVisibleFiles.length) {
+      const targetFiles = getActiveProjectSubtreeFiles();
+      if (targetFiles.length) {
         const proj = state.overview.projects.find((p) => p.id === state.nav.projectId);
+        const label = state.nav.projectPath
+          ? `${proj?.name} — ${state.nav.projectPath.replace(/\/+$/, '').split('/').pop()}`
+          : proj?.name || 'Projeto';
         openShareModal({
           kind: 'collection',
-          items: state.currentVisibleFiles.map((f) => ({ bucket: f.bucket, key: f.key })),
-          title: proj?.name || 'Projeto',
+          items: targetFiles.map((f) => ({ bucket: f.bucket, key: f.key })),
+          title: label,
         });
       }
       return;
@@ -1940,9 +2051,54 @@ function bindEvents() {
       return;
     }
 
+    const toggleTreeBtn = e.target.closest('[data-toggle-tree]');
+    if (toggleTreeBtn) {
+      e.stopPropagation();
+      const key = toggleTreeBtn.dataset.toggleTree;
+      if (state.expandedTreeNodes.has(key)) state.expandedTreeNodes.delete(key);
+      else state.expandedTreeNodes.add(key);
+      saveExpandedTree(state.expandedTreeNodes);
+      renderSidebar(state, el);
+      return;
+    }
+
+    if (e.target.closest('#btn-toggle-all-proj-trees')) {
+      e.stopPropagation();
+      if (!state.overview) return;
+      const projKeys = state.overview.projects.map((p) => `proj::${p.id}`);
+      const anyOpen = projKeys.some((k) => state.expandedTreeNodes.has(k));
+      if (anyOpen) {
+        state.expandedTreeNodes.clear();
+      } else {
+        projKeys.forEach((k) => state.expandedTreeNodes.add(k));
+      }
+      saveExpandedTree(state.expandedTreeNodes);
+      renderSidebar(state, el);
+      return;
+    }
+
+    const projViewModeBtn = e.target.closest('[data-proj-view-mode]');
+    if (projViewModeBtn) {
+      state.projectFlatMode = projViewModeBtn.dataset.projViewMode === 'flat';
+      renderAll();
+      return;
+    }
+
+    const projNodeTarget = e.target.closest('[data-open-proj-node]');
+    if (projNodeTarget) {
+      state.projectFlatMode = false;
+      navigateTo({
+        mode: 'project',
+        projectId: projNodeTarget.dataset.openProjNode,
+        projectPath: projNodeTarget.dataset.projRel || '',
+      });
+      return;
+    }
+
     const projTarget = e.target.closest('[data-open-project]');
     if (projTarget) {
-      navigateTo({ mode: 'project', projectId: projTarget.dataset.openProject });
+      state.projectFlatMode = false;
+      navigateTo({ mode: 'project', projectId: projTarget.dataset.openProject, projectPath: '' });
       return;
     }
 
